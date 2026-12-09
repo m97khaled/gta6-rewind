@@ -1,0 +1,22 @@
+{
+  "name": "GTA VI Rewind",
+  "icons_url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/icons.json",
+  "payloads": [
+    {
+      "id": "gta6-rewind",
+      "name": "GTA VI Rewind",
+      "filename": "gta6-rewind.elf",
+      "url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/gta6-rewind.elf",
+      "version": "3.3.2",
+      "category": "Game Mods",
+      "description": "Live mid-session RAM & manual save rewind tool for GTA VI (PPSA38500).",
+      "author": "m97khaled",
+      "icon_key": "gta6-rewind",
+      "source": "https://github.com/m97khaled/gta6-rewind",
+      "details_url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/README.md",
+      "release_notes": "## v3.3.2\n- Consolidated Payload Manager metadata (payloads.json, icons.json, icon.svg, README.md) into repo root.\n- Fixed Autosaves search with exact #number matching, multi-term AND queries, and clean date/time tokens.\n- Added explicit 128x128 SVG dimensions for crisp Payload Manager icon rendering.\n- Includes streaming ZIP export/import, readable timestamped filenames, and pause/resume PS5 alerts.",
+      "sha256": "28335f9796ae59042ee5582c4b3cefe99c444746368b6e4a385f4713c63d224f",
+      "size": 558192
+    }
+  ]
+}

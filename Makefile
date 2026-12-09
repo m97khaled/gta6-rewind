@@ -1,6 +1,8 @@
 PS5_HOST ?= ps5
 PS5_PORT ?= 9021
-REPO_BASE_URL ?= http://192.168.1.122:8000
+REPO_BASE_URL ?= https://raw.githubusercontent.com/m97khaled/gta6-rewind/main
+REPO_AUTHOR ?= m97khaled
+REPO_SOURCE_URL ?= https://github.com/m97khaled/gta6-rewind
 
 ifdef PS5_PAYLOAD_SDK
     include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
@@ -9,8 +11,7 @@ else
 endif
 
 ELF     := gta6-rewind.elf
-VERSION := 3.2.0
-REPO    := pldmgr_repo
+VERSION := 3.3.2
 
 CFLAGS  := -Wall -Wextra -Werror -Wno-overlength-strings -O2 -g
 LDFLAGS :=
@@ -19,7 +20,7 @@ LDLIBS  := -lpthread
 SRCS := src/main.c
 HDRS := src/webui.h
 
-ICON_SVG := <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="vc" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="\#ff3b9a"/><stop offset="100%" stop-color="\#00e5ff"/></linearGradient></defs><rect width="128" height="128" rx="26" fill="\#0d1117"/><rect x="5" y="5" width="118" height="118" rx="22" fill="none" stroke="url(\#vc)" stroke-width="2.5" opacity=".45"/><path d="M37 37A38 38 0 1 1 27 74" fill="none" stroke="url(\#vc)" stroke-width="9" stroke-linecap="round"/><polygon points="25,49 30,26 48,44" fill="\#ff3b9a"/><text x="65" y="75" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif" font-size="35" font-weight="900" letter-spacing="-1" fill="\#f8fafc">VI</text><polygon points="64,86 70,92 64,98 58,92" fill="url(\#vc)"/></svg>
+RELEASE_NOTES := \#\# v3.3.2\n- Consolidated Payload Manager metadata (payloads.json, icons.json, icon.svg, README.md) into repo root.\n- Fixed Autosaves search with exact \#number matching, multi-term AND queries, and clean date/time tokens.\n- Added explicit 128x128 SVG dimensions for crisp Payload Manager icon rendering.\n- Includes streaming ZIP export/import, readable timestamped filenames, and pause/resume PS5 alerts.
 
 .PHONY: all clean deploy pldmgr-repo
 
@@ -28,20 +29,16 @@ all: $(ELF) pldmgr-repo
 $(ELF): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
-pldmgr-repo: $(ELF)
-	@mkdir -p $(REPO)
-	@cp -f $(ELF) $(REPO)/$(ELF)
-	@printf '%s' '$(ICON_SVG)' > $(REPO)/icon.svg
-	@B64=$$(base64 -w 0 $(REPO)/icon.svg); \
-	printf '{"icons":{"gta6-rewind":"data:image/svg+xml;base64,%s"}}\n' "$$B64" > $(REPO)/icons.json
-	@SHA=$$(sha256sum $(REPO)/$(ELF) | awk '{print $$1}'); \
-	SIZE=$$(stat -c %s $(REPO)/$(ELF)); \
-	printf '{\n  "name": "GTA VI Rewind",\n  "icons_url": "icons.json",\n  "payloads": [\n    {\n      "id": "gta6-rewind",\n      "name": "GTA VI Rewind",\n      "filename": "gta6-rewind.elf",\n      "url": "$(REPO_BASE_URL)/gta6-rewind.elf",\n      "version": "$(VERSION)",\n      "category": "Game Mods",\n      "description": "Live mid-session RAM & manual save rewind daemon for GTA VI (PPSA38500).",\n      "author": "Local",\n      "icon_key": "gta6-rewind",\n      "sha256": "%s",\n      "size": %s\n    }\n  ]\n}\n' "$$SHA" "$$SIZE" > $(REPO)/payloads.json
-	@echo "Generated $(REPO)/ (sha256=$$(sha256sum $(REPO)/$(ELF) | awk '{print $$1}'))"
+pldmgr-repo: $(ELF) icon.svg
+	@B64=$$(base64 -w 0 icon.svg); \
+	printf '{"icons":{"gta6-rewind":"data:image/svg+xml;base64,%s"}}\n' "$$B64" > icons.json
+	@SHA=$$(sha256sum $(ELF) | awk '{print $$1}'); \
+	SIZE=$$(stat -c %s $(ELF)); \
+	printf '{\n  "name": "GTA VI Rewind",\n  "icons_url": "$(REPO_BASE_URL)/icons.json",\n  "payloads": [\n    {\n      "id": "gta6-rewind",\n      "name": "GTA VI Rewind",\n      "filename": "gta6-rewind.elf",\n      "url": "$(REPO_BASE_URL)/gta6-rewind.elf",\n      "version": "$(VERSION)",\n      "category": "Game Mods",\n      "description": "Live mid-session RAM & manual save rewind tool for GTA VI (PPSA38500).",\n      "author": "$(REPO_AUTHOR)",\n      "icon_key": "gta6-rewind",\n      "source": "$(REPO_SOURCE_URL)",\n      "details_url": "$(REPO_BASE_URL)/README.md",\n      "release_notes": "%s",\n      "sha256": "%s",\n      "size": %s\n    }\n  ]\n}\n' '$(RELEASE_NOTES)' "$$SHA" "$$SIZE" > payloads.json; \
+	echo "Generated root payloads.json & icons.json (sha256=$$SHA)"
 
 clean:
-	rm -f $(ELF) $(REPO)/$(ELF) $(REPO)/icon.svg $(REPO)/icons.json $(REPO)/payloads.json
-	@rmdir $(REPO) 2>/dev/null || true
+	rm -f $(ELF) icons.json payloads.json
 
 deploy: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)

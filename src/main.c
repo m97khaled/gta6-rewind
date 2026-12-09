@@ -38,8 +38,11 @@
  * Configuration & Constants
  * ------------------------------------------------------------------------- */
 
-#define APP_VERSION           "3.2.0"
+#define APP_VERSION           "3.3.2"
 #define PLDMGR_FALLBACK_HOST  "192.168.1.111:18460"
+#define ZIP_IO_BUF_SIZE       (64U * 1024U)
+#define ZIP32_MAX_ARCHIVE_BYTES 0xF0000000ULL
+#define MAX_IMPORT_BYTES      (64ULL * 1024ULL * 1024ULL)
 
 /* x86-64 Page-Table Walk flags */
 #define PTE_PRESENT           0x001ULL
@@ -168,7 +171,7 @@ static const char PWA_MANIFEST_JSON[] =
 "}\n";
 
 static const char PWA_ICON_SVG[] =
-"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\">"
+"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"128\" height=\"128\" viewBox=\"0 0 128 128\">"
 "<defs><linearGradient id=\"vc\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">"
 "<stop offset=\"0%\" stop-color=\"#ff3b9a\"/><stop offset=\"100%\" stop-color=\"#00e5ff\"/>"
 "</linearGradient></defs>"
@@ -381,12 +384,13 @@ typedef struct {
 } ram_undo_info_t;
 
 typedef struct {
-    int toasts_enabled;      /* default 1 */
+    int toasts_enabled;      /* Auto-Save Notifications toggle: default 1 */
     int cooldown_sec;        /* disk autosave cooldown: 0, 120, 300, 600; default 0 */
     int ram_cooldown_sec;    /* background RAM capture cooldown: 0, 60, 120, 300; default 60 */
     int auto_prune_enabled;  /* toggleable background RAM-only auto-prune: default 0 (OFF) */
     int auto_prune_limit_mb; /* 500, 750, 1000, 1500; default 750 */
     int stale_reminder_min;  /* 0 (Off), 5, 10, 15; default 0 */
+    int auto_capture_paused; /* pause background LIVE RAM & DISK auto-saves: default 0 (false) */
 } settings_t;
 
 typedef struct {
@@ -436,6 +440,7 @@ typedef struct {
     int64_t  last_save_activity_mono;
     int      stale_reminder_fired;
 
+    char     last_known_mission[MAX_TITLE_LEN + 1];
     char     last_event[256];
 } watcher_state_t;
 
@@ -446,6 +451,7 @@ typedef struct {
     uint64_t snapshots_bytes;
     uint64_t pinned_bytes;
     uint64_t unpinned_bytes;
+    uint64_t keepers_bytes;
     uint64_t pre_restore_bytes;
     uint64_t total_bytes;
 } storage_stats_t;
@@ -517,6 +523,8 @@ static pthread_mutex_t g_ram_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_ram_io_mutex = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t g_running = 1;
 static int g_srv_fd = -1;
+static int g_export_in_progress = 0; /* protected by g_mutex; pauses background auto-prune during ZIP export */
+static uint32_t g_crc32_table[256];
 
 static snapshot_t         *g_snaps = NULL;
 static size_t              g_snap_count = 0;
@@ -530,7 +538,8 @@ static settings_t          g_settings = {
     .ram_cooldown_sec = 60,
     .auto_prune_enabled = 0,
     .auto_prune_limit_mb = 750,
-    .stale_reminder_min = 0
+    .stale_reminder_min = 0,
+    .auto_capture_paused = 0
 };
 static watcher_state_t     g_watcher;
 static char                g_ps5_ip[64] = "127.0.0.1";
@@ -610,6 +619,24 @@ static void init_pldmgr_icons_json(void) {
     g_pldmgr_icons_json_len = (n > 0 && (size_t)n < sizeof(g_pldmgr_icons_json)) ? (size_t)n : 0;
 }
 
+static void crc32_init_table(void) {
+    for (uint32_t i = 0; i < 256U; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) {
+            c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+        }
+        g_crc32_table[i] = c;
+    }
+}
+
+static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, size_t len) {
+    uint32_t c = crc ^ 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        c = g_crc32_table[(c ^ buf[i]) & 0xFFU] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFFU;
+}
+
 static int send_ps5_toast_raw(const char *msg, int *out_errno) {
     notify_request_t req;
     bzero(&req, sizeof(req));
@@ -624,7 +651,16 @@ static int send_ps5_toast_raw(const char *msg, int *out_errno) {
     return ret;
 }
 
-static void send_ps5_toast_if_enabled(int enabled, const char *fmt, ...) {
+static void ps5_notify_always(const char *fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    send_ps5_toast_raw(msg, NULL);
+}
+
+static void ps5_notify_autosave(int enabled, const char *fmt, ...) {
     if (!enabled) return;
     char msg[512];
     va_list ap;
@@ -715,6 +751,61 @@ static void parse_asav_header(const uint8_t *buf, size_t buf_len,
         raw_utf8[o] = '\0';
         sanitize_text(raw_utf8, out_title, out_title_sz);
     }
+}
+
+static void clean_mission_name(const char *raw, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!raw || !raw[0]) return;
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncasecmp(p, "(Autosave)", 10) == 0) {
+        p += 10;
+        while (*p == ' ' || *p == '\t') p++;
+    }
+    sanitize_text(p, out, out_sz);
+}
+
+static void record_last_known_mission_locked(const char *raw_title) {
+    char cleaned[MAX_TITLE_LEN + 1];
+    clean_mission_name(raw_title, cleaned, sizeof(cleaned));
+    if (cleaned[0]) {
+        snprintf(g_watcher.last_known_mission, sizeof(g_watcher.last_known_mission), "%s", cleaned);
+    }
+}
+
+static bool try_read_asav_mission_from_file(const char *path, char *out_mission, size_t out_sz) {
+    if (!out_mission || out_sz == 0) return false;
+    out_mission[0] = '\0';
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    uint8_t hdr[256];
+    ssize_t r = read(fd, hdr, sizeof(hdr));
+    close(fd);
+    if (r <= (ssize_t)RAM_ASAV_TITLE_OFFSET || memcmp(hdr, "ASAV", 4) != 0) {
+        return false;
+    }
+    char raw_title[MAX_TITLE_LEN + 1];
+    parse_asav_header(hdr, (size_t)r, NULL, raw_title, sizeof(raw_title));
+    clean_mission_name(raw_title, out_mission, out_sz);
+    return out_mission[0] != '\0';
+}
+
+static void format_disk_backup_title(int64_t ts, const char *mission, char *out, size_t out_sz) {
+    static const char *const MONTHS[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    if (mission && mission[0]) {
+        snprintf(out, out_sz, "Disk Backup \xC2\xB7 %s", mission);
+        return;
+    }
+    time_t t = (time_t)(ts > 0 ? ts : time(NULL));
+    struct tm tm_buf;
+    localtime_r(&t, &tm_buf);
+    int mon = (tm_buf.tm_mon >= 0 && tm_buf.tm_mon < 12) ? tm_buf.tm_mon : 0;
+    snprintf(out, out_sz, "Save Backup \xC2\xB7 %s %d, %02d:%02d",
+             MONTHS[mon], tm_buf.tm_mday, tm_buf.tm_hour, tm_buf.tm_min);
 }
 
 static bool is_valid_snap_id(const char *id) {
@@ -1433,6 +1524,10 @@ static storage_stats_t calc_storage_locked(void) {
 
         if (g_snaps[i].pinned) s.pinned_bytes += g_snaps[i].size;
         else s.unpinned_bytes += g_snaps[i].size;
+
+        if (g_snaps[i].pinned || strcmp(g_snaps[i].kind, "manual") == 0) {
+            s.keepers_bytes += g_snaps[i].size;
+        }
     }
     struct stat ust;
     if (stat(UNDO_FILE, &ust) == 0) s.pre_restore_bytes += (uint64_t)ust.st_size;
@@ -1460,20 +1555,22 @@ static int save_snapshots_locked(void) {
 }
 
 static int save_settings_locked(void) {
-    char buf[256];
+    char buf[320];
     int n = snprintf(buf, sizeof(buf),
                      "toasts=%d\n"
                      "cooldown=%d\n"
                      "ram_cooldown=%d\n"
                      "auto_prune_enabled=%d\n"
                      "auto_prune_limit_mb=%d\n"
-                     "stale_reminder_min=%d\n",
+                     "stale_reminder_min=%d\n"
+                     "auto_capture_paused=%d\n",
                      g_settings.toasts_enabled ? 1 : 0,
                      g_settings.cooldown_sec,
                      g_settings.ram_cooldown_sec,
                      g_settings.auto_prune_enabled ? 1 : 0,
                      g_settings.auto_prune_limit_mb,
-                     g_settings.stale_reminder_min);
+                     g_settings.stale_reminder_min,
+                     g_settings.auto_capture_paused ? 1 : 0);
     if (n < 0) return -EINVAL;
     return write_bytes_atomic(SETTINGS_FILE, buf, (size_t)n);
 }
@@ -1485,6 +1582,7 @@ static void load_settings_locked(void) {
     g_settings.auto_prune_enabled = 0;     /* strict default OFF */
     g_settings.auto_prune_limit_mb = 750;  /* default 750 MB */
     g_settings.stale_reminder_min = 0;     /* default Off */
+    g_settings.auto_capture_paused = 0;    /* default active (not paused) */
 
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f) {
@@ -1509,6 +1607,8 @@ static void load_settings_locked(void) {
         } else if (strncmp(line, "stale_reminder_min=", 19) == 0) {
             int sm = atoi(line + 19);
             if (sm == 0 || sm == 5 || sm == 10 || sm == 15) g_settings.stale_reminder_min = sm;
+        } else if (strncmp(line, "auto_capture_paused=", 20) == 0) {
+            g_settings.auto_capture_paused = atoi(line + 20) ? 1 : 0;
         }
     }
     fclose(f);
@@ -1761,6 +1861,14 @@ static void load_snapshots_locked(void) {
             sw->last_hash = 0;
         }
     }
+
+    /* Seed last_known_mission from newest LIVE RAM snapshot if present */
+    for (size_t i = 0; i < g_snap_count; i++) {
+        if (strcmp(g_snaps[i].kind, "ram") == 0 && g_snaps[i].game_title[0]) {
+            record_last_known_mission_locked(g_snaps[i].game_title);
+            break;
+        }
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -1832,7 +1940,7 @@ static void generate_ram_snap_id_locked(time_t ts, uint64_t hash, char *out_id, 
  * or Undo backups.
  */
 static size_t auto_prune_ram_if_enabled_locked(void) {
-    if (!g_settings.auto_prune_enabled) return 0;
+    if (!g_settings.auto_prune_enabled || g_export_in_progress > 0) return 0;
 
     int limit_mb = g_settings.auto_prune_limit_mb;
     if (limit_mb != 500 && limit_mb != 750 && limit_mb != 1000 && limit_mb != 1500) {
@@ -1888,7 +1996,7 @@ static size_t auto_prune_ram_if_enabled_locked(void) {
     return deleted;
 }
 
-static void check_storage_toast_locked(const char *capture_toast_msg) {
+static void check_storage_toast_locked(const char *capture_toast_msg, int always_notify) {
     storage_stats_t st = calc_storage_locked();
     int toasts = g_settings.toasts_enabled;
     if (st.total_bytes >= STORAGE_WARN_BYTES) {
@@ -1898,18 +2006,26 @@ static void check_storage_toast_locked(const char *capture_toast_msg) {
             format_bytes(st.total_bytes, tot_str, sizeof(tot_str));
             g_watcher.over_limit_notified = 1;
             g_watcher.last_notified_bytes = st.total_bytes;
-            send_ps5_toast_if_enabled(toasts, "%s | Storage WARNING: %s (>= 1 GB)",
-                                      capture_toast_msg, tot_str);
+            if (always_notify) {
+                ps5_notify_always("%s | Storage WARNING: %s (>= 1 GB)", capture_toast_msg, tot_str);
+            } else {
+                ps5_notify_autosave(toasts, "%s | Storage WARNING: %s (>= 1 GB)", capture_toast_msg, tot_str);
+            }
             return;
         }
     } else {
         g_watcher.over_limit_notified = 0;
         g_watcher.last_notified_bytes = 0;
     }
-    send_ps5_toast_if_enabled(toasts, "%s", capture_toast_msg);
+    if (always_notify) {
+        ps5_notify_always("%s", capture_toast_msg);
+    } else {
+        ps5_notify_autosave(toasts, "%s", capture_toast_msg);
+    }
 }
 
 static int commit_ram_snapshot(int ram_slot_idx,
+                               int is_manual_btn,
                                const uint8_t *buf,
                                size_t buf_len,
                                uint64_t hash,
@@ -1981,6 +2097,11 @@ static int commit_ram_snapshot(int ram_slot_idx,
     sort_snapshots_locked();
     save_snapshots_locked();
 
+    /* Track last known mission name for smart DISK auto-naming */
+    if (s.game_title[0]) {
+        record_last_known_mission_locked(s.game_title);
+    }
+
     /* Reset stale-save reminder timer on any newly captured LIVE RAM save */
     g_watcher.last_save_activity_mono = monotonic_sec();
     g_watcher.stale_reminder_fired = 0;
@@ -1995,7 +2116,7 @@ static int commit_ram_snapshot(int ram_slot_idx,
 
     char toast_msg[320];
     snprintf(toast_msg, sizeof(toast_msg), "GTA6 Rewind: Captured %s", disp);
-    check_storage_toast_locked(toast_msg);
+    check_storage_toast_locked(toast_msg, is_manual_btn ? 1 : 0);
 
     if (out_snap) *out_snap = s;
     pthread_mutex_unlock(&g_mutex);
@@ -2122,6 +2243,16 @@ static int capture_slot_snapshot_locked(int slot_idx,
     s.game_title[0] = '\0';
     s.label[0] = '\0';
 
+    /* Smart auto-naming for DISK autosaves: unencrypted ASAV header -> last known mission -> Save Backup date */
+    if (!sw->is_manual) {
+        char mission[MAX_TITLE_LEN + 1] = {0};
+        if (!try_read_asav_mission_from_file(final_path, mission, sizeof(mission)) &&
+            g_watcher.last_known_mission[0]) {
+            snprintf(mission, sizeof(mission), "%s", g_watcher.last_known_mission);
+        }
+        format_disk_backup_title(s.save_ts, mission, s.game_title, sizeof(s.game_title));
+    }
+
     if (add_snapshot_mem_locked(&s) != 0) {
         unlink(final_path);
         snprintf(out_msg, out_msg_sz, "Out of memory storing snapshot metadata");
@@ -2171,7 +2302,7 @@ static int capture_slot_snapshot_locked(int slot_idx,
     char toast_msg[256];
     snprintf(toast_msg, sizeof(toast_msg), "GTA6 Rewind: %s %s saved (%s)",
              trigger_tag, slot_short, sz_str);
-    check_storage_toast_locked(toast_msg);
+    check_storage_toast_locked(toast_msg, (is_manual_btn || sw->is_manual) ? 1 : 0);
     return 0;
 }
 
@@ -2261,8 +2392,7 @@ static int restore_snapshot_locked(const char *id, int force, char *out_msg, siz
              disp, target_snap.slot, sz_str,
              is_manual_slot ? " Open Pause -> Load Game." : " Pre-restore undo saved.");
 
-    send_ps5_toast_if_enabled(g_settings.toasts_enabled,
-                              "GTA6 Rewind: Restored %s -> %s", disp, target_snap.slot);
+    ps5_notify_always("GTA6 Rewind: Restored %s -> %s", disp, target_snap.slot);
     return 0;
 }
 
@@ -2312,8 +2442,7 @@ static int undo_last_restore_locked(int force, char *out_msg, size_t out_msg_sz)
              "Undo complete: restored pre-restore copy -> %s (%s, mode 0600).",
              slot, sz_str);
 
-    send_ps5_toast_if_enabled(g_settings.toasts_enabled,
-                              "GTA6 Rewind: Undid restore -> %s (%s)", slot, sz_str);
+    ps5_notify_always("GTA6 Rewind: Undid restore -> %s (%s)", slot, sz_str);
     return 0;
 }
 
@@ -2345,8 +2474,7 @@ static int fix_autosave_perms_locked(char *out_msg, size_t out_msg_sz) {
 
     set_last_event_locked("Fixed %s permissions to 0600", AUTO_SLOT_NAME);
     snprintf(out_msg, out_msg_sz, "Set %s permissions to 0600", AUTO_SLOT_NAME);
-    send_ps5_toast_if_enabled(g_settings.toasts_enabled,
-                              "GTA6 Rewind: Fixed %s mode to 0600", AUTO_SLOT_NAME);
+    ps5_notify_always("GTA6 Rewind: Fixed %s mode to 0600", AUTO_SLOT_NAME);
     return 0;
 }
 
@@ -2420,8 +2548,7 @@ static int prune_unpinned_locked(char *out_msg, size_t out_msg_sz, size_t *out_d
     }
 
     set_last_event_locked("Pruned %zu unpinned (%s freed)", deleted, freed_str);
-    send_ps5_toast_if_enabled(g_settings.toasts_enabled,
-                              "GTA6 Rewind: Pruned %zu snapshots (%s freed)", deleted, freed_str);
+    ps5_notify_always("GTA6 Rewind: Pruned %zu snapshots (%s freed)", deleted, freed_str);
     return 0;
 }
 
@@ -3070,6 +3197,7 @@ static void *ram_watcher_thread_fn(void *arg) {
 
         pthread_mutex_lock(&g_mutex);
         int ram_cd_sec = g_settings.ram_cooldown_sec;
+        int auto_paused = g_settings.auto_capture_paused;
         pthread_mutex_unlock(&g_mutex);
 
         int any_pending_verify = 0;
@@ -3097,6 +3225,20 @@ static void *ram_watcher_thread_fn(void *arg) {
 
             local_slots[i].last_save_ts = save_ts;
             snprintf(local_slots[i].last_game_title, sizeof(local_slots[i].last_game_title), "%s", title);
+
+            if (title[0]) {
+                pthread_mutex_lock(&g_mutex);
+                record_last_known_mission_locked(title);
+                pthread_mutex_unlock(&g_mutex);
+            }
+
+            /* When auto-saves are paused, keep slot tracking live but skip automatic captures */
+            if (auto_paused) {
+                local_slots[i].has_last_hash = 1;
+                local_slots[i].last_hash = h;
+                local_slots[i].pending_verify = 0;
+                continue;
+            }
 
             if (!local_slots[i].has_last_hash) {
                 pthread_mutex_lock(&g_mutex);
@@ -3135,7 +3277,7 @@ static void *ram_watcher_thread_fn(void *arg) {
 
                 char msg[256];
                 int dup = 0;
-                int crc = commit_ram_snapshot((int)i, ram_buf, rsize, h, save_ts, title,
+                int crc = commit_ram_snapshot((int)i, 0, ram_buf, rsize, h, save_ts, title,
                                               msg, sizeof(msg), &dup, NULL);
                 if (crc == 0) {
                     local_slots[i].has_last_hash = 1;
@@ -3506,10 +3648,15 @@ static void *watcher_thread_fn(void *arg) {
             }
             set_last_event_locked("PPSA38500 closed; settling 4s for post-exit autosave");
         } else if (cur_running) {
+            int just_started = !g_watcher.prev_game_running;
             g_watcher.exit_check_pending = 0;
-            if (!g_watcher.prev_game_running || g_watcher.last_save_activity_mono == 0) {
+            if (just_started || g_watcher.last_save_activity_mono == 0) {
                 g_watcher.last_save_activity_mono = now_mono;
                 g_watcher.stale_reminder_fired = 0;
+            }
+            if (just_started && g_settings.auto_capture_paused) {
+                set_last_event_locked("PPSA38500 started while auto-saves are PAUSED");
+                ps5_notify_always("GTA VI Rewind: GTA VI running — auto-saves are PAUSED");
             }
         } else {
             g_watcher.last_save_activity_mono = 0;
@@ -3517,7 +3664,27 @@ static void *watcher_thread_fn(void *arg) {
         }
         g_watcher.prev_game_running = cur_running;
 
-        if (g_watcher.exit_check_pending) {
+        if (g_settings.auto_capture_paused) {
+            /* Auto-saves paused: keep target stat metadata fresh but skip background DISK autosave capture */
+            g_watcher.exit_check_pending = 0;
+            slot_watch_t *auto_sw = &g_watcher.slots[0];
+            struct stat ast;
+            if (stat(TARGET_SAVE_PATH, &ast) == 0 && S_ISREG(ast.st_mode)) {
+                auto_sw->exists = 1;
+                auto_sw->mtime_sec = (int64_t)ast.st_mtim.tv_sec;
+                auto_sw->mtime_nsec = (int64_t)ast.st_mtim.tv_nsec;
+                auto_sw->size = (uint64_t)ast.st_size;
+                auto_sw->mode = (uint32_t)(ast.st_mode & 07777);
+                auto_sw->has_baseline = 1;
+                auto_sw->baseline_mtime_sec = auto_sw->mtime_sec;
+                auto_sw->baseline_mtime_nsec = auto_sw->mtime_nsec;
+                auto_sw->baseline_size = auto_sw->size;
+            } else {
+                auto_sw->exists = 0;
+                auto_sw->mode = 0;
+            }
+            auto_sw->pending_change = 0;
+        } else if (g_watcher.exit_check_pending) {
             struct stat ast;
             if (stat(TARGET_SAVE_PATH, &ast) == 0 && S_ISREG(ast.st_mode)) {
                 slot_watch_t *auto_sw = &g_watcher.slots[0];
@@ -3558,11 +3725,12 @@ static void *watcher_thread_fn(void *arg) {
             poll_single_slot_locked(0, now_mono);
         }
 
+        /* Manual slots (SLOT 00..14) always capture even when auto-saves are paused */
         for (int i = 1; i < TOTAL_SLOTS; i++) {
             poll_single_slot_locked(i, now_mono);
         }
 
-        /* Stale save reminder (fires once per interval while PPSA38500 is running) */
+        /* Stale save reminder (controlled by its own setting, always notifies when fired) */
         if (cur_running && g_settings.stale_reminder_min > 0 &&
             !g_watcher.stale_reminder_fired && g_watcher.last_save_activity_mono > 0) {
             int64_t elapsed_sec = now_mono - g_watcher.last_save_activity_mono;
@@ -3570,9 +3738,8 @@ static void *watcher_thread_fn(void *arg) {
                 g_watcher.stale_reminder_fired = 1;
                 set_last_event_locked("Stale save reminder sent (%dm since last save)",
                                       g_settings.stale_reminder_min);
-                send_ps5_toast_if_enabled(g_settings.toasts_enabled,
-                                          "GTA6 Rewind: %dm since last save — quick-save Slot 6",
-                                          g_settings.stale_reminder_min);
+                ps5_notify_always("GTA6 Rewind: %dm since last save — quick-save Slot 6",
+                                  g_settings.stale_reminder_min);
             }
         }
 
@@ -3901,22 +4068,24 @@ static void handle_api_status(int client_fd) {
                ",\"storage\":{\"total_bytes\":%" PRIu64 ",\"snapshots_bytes\":%" PRIu64
                ",\"ram_bytes\":%" PRIu64 ",\"auto_bytes\":%" PRIu64 ",\"manual_bytes\":%" PRIu64
                ",\"pinned_bytes\":%" PRIu64 ",\"unpinned_bytes\":%" PRIu64
-               ",\"pre_restore_bytes\":%" PRIu64 ",\"warn_bytes\":%" PRIu64
-               ",\"prune_target_bytes\":%" PRIu64 ",\"warning\":%s}",
+               ",\"keepers_bytes\":%" PRIu64 ",\"pre_restore_bytes\":%" PRIu64
+               ",\"warn_bytes\":%" PRIu64 ",\"prune_target_bytes\":%" PRIu64 ",\"warning\":%s}",
                st.total_bytes, st.snapshots_bytes, st.ram_bytes, st.auto_bytes, st.manual_bytes,
-               st.pinned_bytes, st.unpinned_bytes, st.pre_restore_bytes,
+               st.pinned_bytes, st.unpinned_bytes, st.keepers_bytes, st.pre_restore_bytes,
                (uint64_t)STORAGE_WARN_BYTES, (uint64_t)PRUNE_TARGET_BYTES,
                (st.total_bytes >= STORAGE_WARN_BYTES) ? "true" : "false");
 
     sb_appendf(&sb,
                ",\"settings\":{\"toasts\":%s,\"cooldown\":%d,\"ram_cooldown\":%d"
-               ",\"auto_prune_enabled\":%s,\"auto_prune_limit_mb\":%d,\"stale_reminder_min\":%d}",
+               ",\"auto_prune_enabled\":%s,\"auto_prune_limit_mb\":%d,\"stale_reminder_min\":%d"
+               ",\"auto_capture_paused\":%s}",
                g_settings.toasts_enabled ? "true" : "false",
                g_settings.cooldown_sec,
                g_settings.ram_cooldown_sec,
                g_settings.auto_prune_enabled ? "true" : "false",
                g_settings.auto_prune_limit_mb,
-               g_settings.stale_reminder_min);
+               g_settings.stale_reminder_min,
+               g_settings.auto_capture_paused ? "true" : "false");
 
     sb_appendf(&sb, ",\"undo\":{\"available\":%s,\"timestamp\":%" PRId64 ",\"size\":%" PRIu64
                     ",\"hash\":\"%016" PRIx64 "\",\"target_slot\":",
@@ -4262,10 +4431,9 @@ static void handle_api_ram_inject(int client_fd, const char *query, const char *
     pthread_mutex_lock(&g_mutex);
     set_last_event_locked("Live rewind ready: %s (2 slots verified%s)",
                           disp_title, rediscovered ? ", rescanned" : "");
-    int toasts = g_settings.toasts_enabled;
     pthread_mutex_unlock(&g_mutex);
 
-    send_ps5_toast_if_enabled(toasts, "GTA6 Rewind: Rewind Ready — Pause -> Load Game -> Autosave");
+    ps5_notify_always("GTA6 Rewind: Rewind Ready — Pause -> Load Game -> Autosave");
 
     char resp[400];
     int rlen = snprintf(resp, sizeof(resp),
@@ -4450,10 +4618,9 @@ static void handle_api_ram_undo(int client_fd) {
 
     pthread_mutex_lock(&g_mutex);
     set_last_event_locked("Undid live rewind (both slots verified%s)", rediscovered ? ", rescanned" : "");
-    int toasts = g_settings.toasts_enabled;
     pthread_mutex_unlock(&g_mutex);
 
-    send_ps5_toast_if_enabled(toasts, "GTA6 Rewind: Undo Rewind Ready — Pause -> Load Game -> Autosave");
+    ps5_notify_always("GTA6 Rewind: Undo Rewind Ready — Pause -> Load Game -> Autosave");
 
     char resp[360];
     int rlen = snprintf(resp, sizeof(resp),
@@ -4552,11 +4719,11 @@ static void handle_api_snapshot(int client_fd) {
             return;
         }
 
-        /* Manual Snapshot Now (RAM) ALWAYS bypasses RAM cooldown */
+        /* Manual Save Checkpoint (RAM) ALWAYS bypasses cooldown/pause and always notifies */
         char msg[256];
         int dup = 0;
         snapshot_t snap;
-        int rc = commit_ram_snapshot(best_idx, best_buf, best_len, best_hash, best_ts, best_title,
+        int rc = commit_ram_snapshot(best_idx, 1, best_buf, best_len, best_hash, best_ts, best_title,
                                      msg, sizeof(msg), &dup, &snap);
         free(best_buf);
 
@@ -4915,6 +5082,18 @@ static void handle_api_settings(int client_fd, const char *query, const char *bo
         g_watcher.stale_reminder_fired = 0;
         changed = 1;
     }
+    int pause_state_changed = 0;
+    int new_paused_state = 0;
+    if (req_get_param(query, body, "auto_capture_paused", val, sizeof(val))) {
+        int prev_paused = g_settings.auto_capture_paused;
+        new_paused_state = (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0) ? 1 : 0;
+        g_settings.auto_capture_paused = new_paused_state;
+        if (prev_paused != new_paused_state) {
+            pause_state_changed = 1;
+            set_last_event_locked(new_paused_state ? "Auto-saves paused" : "Auto-saves resumed");
+        }
+        changed = 1;
+    }
     if (changed) {
         save_settings_locked();
         if (g_settings.auto_prune_enabled) {
@@ -4923,7 +5102,46 @@ static void handle_api_settings(int client_fd, const char *query, const char *bo
     }
     pthread_mutex_unlock(&g_mutex);
 
+    if (pause_state_changed) {
+        ps5_notify_always(new_paused_state
+                          ? "GTA VI Rewind: Auto-saves paused"
+                          : "GTA VI Rewind: Auto-saves resumed");
+    }
+
     http_send_json_msg(client_fd, 200, "OK", 1, "Settings saved");
+}
+
+static void handle_api_pause_toggle(int client_fd, const char *query, const char *body) {
+    char val[16] = {0};
+    int paused = 0;
+    int state_changed = 0;
+
+    pthread_mutex_lock(&g_mutex);
+    int prev_paused = g_settings.auto_capture_paused;
+    if (req_get_param(query, body, "paused", val, sizeof(val))) {
+        g_settings.auto_capture_paused = (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0) ? 1 : 0;
+    } else {
+        g_settings.auto_capture_paused = g_settings.auto_capture_paused ? 0 : 1;
+    }
+    paused = g_settings.auto_capture_paused;
+    state_changed = (prev_paused != paused);
+    save_settings_locked();
+    set_last_event_locked(paused ? "Auto-saves paused (manual & rewind remain active)" : "Auto-saves resumed");
+    pthread_mutex_unlock(&g_mutex);
+
+    if (state_changed) {
+        ps5_notify_always(paused
+                          ? "GTA VI Rewind: Auto-saves paused"
+                          : "GTA VI Rewind: Auto-saves resumed");
+    }
+
+    char resp[192];
+    int len = snprintf(resp, sizeof(resp),
+                       "{\"ok\":true,\"auto_capture_paused\":%s,\"message\":\"%s\"}",
+                       paused ? "true" : "false",
+                       paused ? "Auto-saves paused (manual saves & live rewind stay active)" : "Auto-saves resumed");
+    http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
+                       resp, (len > 0) ? (size_t)len : 0);
 }
 
 /*
@@ -4974,10 +5192,8 @@ static void handle_api_usb_export_pinned(int client_fd) {
     /* Snapshot list of pinned entries under lock so slow USB I/O never blocks API */
     snapshot_t *pinned = NULL;
     size_t pinned_count = 0;
-    int toasts_enabled = 1;
 
     pthread_mutex_lock(&g_mutex);
-    toasts_enabled = g_settings.toasts_enabled;
     for (size_t i = 0; i < g_snap_count; i++) {
         if (g_snaps[i].pinned) pinned_count++;
     }
@@ -5105,9 +5321,8 @@ static void handle_api_usb_export_pinned(int client_fd) {
     set_last_event_locked("Exported %zu pinned saves (%s) to %s", exported, sz_str, export_dir);
     pthread_mutex_unlock(&g_mutex);
 
-    send_ps5_toast_if_enabled(toasts_enabled,
-                              "GTA6 Rewind: Backed up %zu pinned saves to USB (%s)",
-                              exported, sz_str);
+    ps5_notify_always("GTA6 Rewind: Backed up %zu pinned saves to USB (%s)",
+                      exported, sz_str);
 
     strbuf_t resp;
     sb_init(&resp);
@@ -5125,10 +5340,10 @@ static void handle_api_shutdown(int client_fd, const char *query, const char *bo
     if (req_get_param(query, body, "silent", silent_str, sizeof(silent_str))) {
         silent = (strcmp(silent_str, "1") == 0 || strcasecmp(silent_str, "true") == 0);
     }
-    http_send_json_msg(client_fd, 200, "OK", 1, "GTA6 Rewind daemon stopping");
+    http_send_json_msg(client_fd, 200, "OK", 1, "GTA VI Rewind background service stopping");
     shutdown(client_fd, SHUT_WR);
     if (!silent) {
-        send_ps5_toast_raw("GTA6 Rewind stopped", NULL);
+        send_ps5_toast_raw("GTA VI Rewind stopped", NULL);
     }
     request_daemon_shutdown();
 }
@@ -5313,6 +5528,38 @@ static void handle_api_ram_dump(int client_fd, const char *query) {
     free(dump_buf);
 }
 
+static void zip_sanitize_slug(const char *raw, char *dst, size_t dst_sz);
+
+static void format_readable_snap_filename(const snapshot_t *s, char *out_name, size_t out_sz) {
+    time_t ts = (time_t)snap_effective_ts(s);
+    struct tm tm_buf;
+    localtime_r(&ts, &tm_buf);
+
+    char ts_str[24];
+    snprintf(ts_str, sizeof(ts_str), "%04d-%02d-%02d_%02d-%02d-%02d",
+             tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+             tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+
+    char slot_part[16] = {0};
+    if (strcmp(s->kind, "manual") == 0) {
+        int sidx = slot_index_from_name(s->slot);
+        if (sidx >= 1) snprintf(slot_part, sizeof(slot_part), "_slot%02d", sidx - 1);
+        else snprintf(slot_part, sizeof(slot_part), "_manual");
+    }
+
+    char slug[48] = {0};
+    if (s->label[0]) zip_sanitize_slug(s->label, slug, sizeof(slug));
+    else if (s->game_title[0]) zip_sanitize_slug(s->game_title, slug, sizeof(slug));
+    if (!slug[0]) {
+        if (strcmp(s->kind, "ram") == 0) snprintf(slug, sizeof(slug), "Live_RAM");
+        else if (strcmp(s->kind, "manual") == 0) snprintf(slug, sizeof(slug), "Manual_Save");
+        else snprintf(slug, sizeof(slug), "Disk_Backup");
+    }
+
+    uint32_t h8 = (uint32_t)(s->hash >> 32);
+    snprintf(out_name, out_sz, "%s%s_%s_%08x.dat", ts_str, slot_part, slug, h8);
+}
+
 static void handle_api_download(int client_fd, const char *query) {
     char id[MAX_ID_LEN + 8] = {0};
     if (!form_get_param(query, "id", id, sizeof(id)) || !is_valid_snap_id(id)) {
@@ -5321,7 +5568,7 @@ static void handle_api_download(int client_fd, const char *query) {
     }
 
     char fpath[512];
-    char dl_name[160];
+    char dl_name[192];
     int fd = -1;
     uint64_t fsize = 0;
 
@@ -5330,8 +5577,7 @@ static void handle_api_download(int client_fd, const char *query) {
     if (idx >= 0) {
         const snapshot_t *s = &g_snaps[idx];
         snap_file_path_for(s->kind, s->id, fpath, sizeof(fpath));
-        if (strcmp(s->kind, "ram") == 0) snprintf(dl_name, sizeof(dl_name), "%s.dat", s->id);
-        else snprintf(dl_name, sizeof(dl_name), "%s_%s.bin", s->slot, s->id);
+        format_readable_snap_filename(s, dl_name, sizeof(dl_name));
         fd = open(fpath, O_RDONLY);
         if (fd >= 0) {
             struct stat st;
@@ -5348,6 +5594,988 @@ static void handle_api_download(int client_fd, const char *query) {
 
     stream_fd_response(client_fd, fd, fsize, "application/octet-stream", dl_name);
     close(fd);
+}
+
+/* -------------------------------------------------------------------------
+ * Zero-Dependency Streaming ZIP32 Export (GET /api/export-zip?scope=all|keepers)
+ * - Pure C, STORE (method 0), IEEE CRC-32, UTF-8 flag 0x0800
+ * - Zero temp files on /data, 64 KB buffered I/O, exact upfront Content-Length
+ * - Dedicated detached pthread + g_export_in_progress auto-prune pause guard
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    char           arc_name[256];
+    char           disk_path[512];
+    const uint8_t *mem_data;
+    uint32_t       size;
+    uint32_t       crc32;
+    uint32_t       lfh_offset;
+    uint16_t       dos_time;
+    uint16_t       dos_date;
+    uint16_t       name_len;
+} zip_entry_t;
+
+typedef struct {
+    int client_fd;
+    int scope_keepers; /* 0 = all, 1 = keepers (pinned + manual + manifest.json) */
+} zip_export_job_t;
+
+static inline void zip_put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static inline void zip_put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void zip_encode_dos_time(int64_t unix_ts, uint16_t *out_time, uint16_t *out_date) {
+    time_t t = (time_t)(unix_ts > 0 ? unix_ts : time(NULL));
+    struct tm tm_buf;
+    localtime_r(&t, &tm_buf);
+    int yr = tm_buf.tm_year + 1900;
+    if (yr < 1980) yr = 1980;
+    if (yr > 2107) yr = 2107;
+    *out_time = (uint16_t)(((tm_buf.tm_hour & 0x1F) << 11) |
+                           ((tm_buf.tm_min & 0x3F) << 5) |
+                           ((tm_buf.tm_sec / 2) & 0x1F));
+    *out_date = (uint16_t)((((yr - 1980) & 0x7F) << 9) |
+                           (((tm_buf.tm_mon + 1) & 0x0F) << 5) |
+                           (tm_buf.tm_mday & 0x1F));
+}
+
+static void zip_sanitize_slug(const char *raw, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0) return;
+    dst[0] = '\0';
+    if (!raw || !raw[0]) return;
+
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncasecmp(p, "(Autosave)", 10) == 0) {
+        p += 10;
+        while (*p == ' ' || *p == '\t') p++;
+    } else if (strncasecmp(p, "Disk Backup", 11) == 0) {
+        p += 11;
+        while (*p && (*p == ' ' || (unsigned char)*p == 0xC2 || (unsigned char)*p == 0xB7 || *p == '-' || *p == ':')) p++;
+    } else if (strncasecmp(p, "Save Backup", 11) == 0) {
+        p += 11;
+        while (*p && (*p == ' ' || (unsigned char)*p == 0xC2 || (unsigned char)*p == 0xB7 || *p == '-' || *p == ':')) p++;
+    }
+
+    size_t o = 0;
+    int prev_us = 1;
+    size_t max_o = (dst_sz - 1 < 40) ? (dst_sz - 1) : 40;
+    while (*p && o < max_o) {
+        unsigned char c = (unsigned char)*p++;
+        if (isalnum(c) || c == '-') {
+            dst[o++] = (char)c;
+            prev_us = 0;
+        } else if (!prev_us) {
+            dst[o++] = '_';
+            prev_us = 1;
+        }
+    }
+    while (o > 0 && (dst[o - 1] == '_' || dst[o - 1] == '-')) o--;
+    dst[o] = '\0';
+}
+
+static bool zip_arc_name_exists(const zip_entry_t *entries, size_t count, const char *name) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(entries[i].arc_name, name) == 0) return true;
+    }
+    return false;
+}
+
+static void zip_build_unique_snap_name(const snapshot_t *s,
+                                       const zip_entry_t *entries,
+                                       size_t count,
+                                       char *out_name,
+                                       size_t out_sz) {
+    const char *folder;
+    if (s->pinned) folder = "pinned";
+    else if (strcmp(s->kind, "manual") == 0) folder = "manual";
+    else if (strcmp(s->kind, "ram") == 0) folder = "autosaves/live_ram";
+    else folder = "autosaves/disk";
+
+    char fname[192];
+    format_readable_snap_filename(s, fname, sizeof(fname));
+    size_t flen = strlen(fname);
+    char stem[192];
+    if (flen > 4 && strcmp(fname + flen - 4, ".dat") == 0) {
+        memcpy(stem, fname, flen - 4);
+        stem[flen - 4] = '\0';
+    } else {
+        snprintf(stem, sizeof(stem), "%s", fname);
+    }
+
+    snprintf(out_name, out_sz, "%s/%s.dat", folder, stem);
+    int dup_n = 2;
+    while (zip_arc_name_exists(entries, count, out_name)) {
+        snprintf(out_name, out_sz, "%s/%s_%d.dat", folder, stem, dup_n++);
+    }
+}
+
+static int zip_emit_lfh(int fd, const zip_entry_t *e) {
+    uint8_t hdr[30];
+    zip_put32(hdr + 0,  0x04034B50U);
+    zip_put16(hdr + 4,  20U);          /* version needed: 2.0 */
+    zip_put16(hdr + 6,  0x0800U);      /* UTF-8 filename flag */
+    zip_put16(hdr + 8,  0U);           /* compression: STORE */
+    zip_put16(hdr + 10, e->dos_time);
+    zip_put16(hdr + 12, e->dos_date);
+    zip_put32(hdr + 14, e->crc32);
+    zip_put32(hdr + 18, e->size);
+    zip_put32(hdr + 22, e->size);
+    zip_put16(hdr + 26, e->name_len);
+    zip_put16(hdr + 28, 0U);
+    if (send_all_sock(fd, hdr, sizeof(hdr)) != 0) return -1;
+    if (send_all_sock(fd, e->arc_name, e->name_len) != 0) return -1;
+    return 0;
+}
+
+static int zip_emit_cdfh(int fd, const zip_entry_t *e) {
+    uint8_t hdr[46];
+    zip_put32(hdr + 0,  0x02014B50U);
+    zip_put16(hdr + 4,  0x0314U);      /* version made by: UNIX 2.0 */
+    zip_put16(hdr + 6,  20U);          /* version needed: 2.0 */
+    zip_put16(hdr + 8,  0x0800U);      /* UTF-8 filename flag */
+    zip_put16(hdr + 10, 0U);           /* compression: STORE */
+    zip_put16(hdr + 12, e->dos_time);
+    zip_put16(hdr + 14, e->dos_date);
+    zip_put32(hdr + 16, e->crc32);
+    zip_put32(hdr + 20, e->size);
+    zip_put32(hdr + 24, e->size);
+    zip_put16(hdr + 28, e->name_len);
+    zip_put16(hdr + 30, 0U);           /* extra len */
+    zip_put16(hdr + 32, 0U);           /* comment len */
+    zip_put16(hdr + 34, 0U);           /* disk start */
+    zip_put16(hdr + 36, 0U);           /* internal attrs */
+    zip_put32(hdr + 38, 0100644U << 16); /* external attrs: regular file 0644 */
+    zip_put32(hdr + 42, e->lfh_offset);
+    if (send_all_sock(fd, hdr, sizeof(hdr)) != 0) return -1;
+    if (send_all_sock(fd, e->arc_name, e->name_len) != 0) return -1;
+    return 0;
+}
+
+static int zip_emit_eocd(int fd, uint16_t count, uint32_t cd_size, uint32_t cd_offset) {
+    uint8_t eocd[22];
+    zip_put32(eocd + 0,  0x06054B50U);
+    zip_put16(eocd + 4,  0U);
+    zip_put16(eocd + 6,  0U);
+    zip_put16(eocd + 8,  count);
+    zip_put16(eocd + 10, count);
+    zip_put32(eocd + 12, cd_size);
+    zip_put32(eocd + 16, cd_offset);
+    zip_put16(eocd + 20, 0U);
+    return send_all_sock(fd, eocd, sizeof(eocd));
+}
+
+static void *zip_export_thread_fn(void *arg) {
+    zip_export_job_t *job = (zip_export_job_t *)arg;
+    int client_fd = job->client_fd;
+    int scope_keepers = job->scope_keepers;
+    const char *scope_str = scope_keepers ? "keepers" : "all";
+    free(job);
+
+    int nodelay = 1;
+    int sndbuf = SOCK_SNDBUF_SIZE;
+    setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    struct timeval tv = { .tv_sec = 120, .tv_usec = 0 };
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    /* Pause background auto-pruning while this export runs */
+    pthread_mutex_lock(&g_mutex);
+    g_export_in_progress++;
+
+    size_t max_entries = g_snap_count + 4;
+    snapshot_t *snaps_copy = NULL;
+    size_t snap_sel_count = 0;
+    if (g_snap_count > 0) {
+        snaps_copy = (snapshot_t *)malloc(g_snap_count * sizeof(snapshot_t));
+        if (snaps_copy) {
+            for (size_t i = 0; i < g_snap_count; i++) {
+                const snapshot_t *s = &g_snaps[i];
+                if (scope_keepers && !s->pinned && strcmp(s->kind, "manual") != 0) continue;
+                snaps_copy[snap_sel_count++] = *s;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_mutex);
+
+    if (snap_sel_count == 0) {
+        free(snaps_copy);
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        http_send_json_msg(client_fd, 404, "Not Found", 0,
+                           scope_keepers
+                           ? "No pinned or manual snapshots available to export."
+                           : "No snapshots available to export.");
+        close(client_fd);
+        return NULL;
+    }
+
+    zip_entry_t *entries = (zip_entry_t *)calloc(max_entries, sizeof(zip_entry_t));
+    if (!entries) {
+        free(snaps_copy);
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, "Out of memory preparing ZIP export");
+        close(client_fd);
+        return NULL;
+    }
+
+    time_t now = time(NULL);
+    strbuf_t mf;
+    sb_init(&mf);
+    sb_appendf(&mf,
+               "{\n  \"version\": \"" APP_VERSION "\",\n  \"scope\": \"%s\",\n  \"exported_at\": %" PRId64 ",\n  \"snapshots\": [\n",
+               scope_str, (int64_t)now);
+
+    size_t entry_count = 0;
+    size_t snap_added = 0;
+    uint64_t total_snap_bytes = 0;
+    int oversized = 0;
+
+    for (size_t i = 0; i < snap_sel_count; i++) {
+        const snapshot_t *s = &snaps_copy[i];
+        char disk_path[512];
+        snap_file_path_for(s->kind, s->id, disk_path, sizeof(disk_path));
+
+        struct stat st;
+        if (stat(disk_path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if ((uint64_t)st.st_size > ZIP32_MAX_ARCHIVE_BYTES) {
+            oversized = 1;
+            break;
+        }
+
+        zip_entry_t *e = &entries[entry_count];
+        zip_build_unique_snap_name(s, entries, entry_count, e->arc_name, sizeof(e->arc_name));
+        snprintf(e->disk_path, sizeof(e->disk_path), "%s", disk_path);
+        e->mem_data = NULL;
+        e->size = (uint32_t)st.st_size;
+        e->name_len = (uint16_t)strlen(e->arc_name);
+        zip_encode_dos_time(snap_effective_ts(s), &e->dos_time, &e->dos_date);
+        entry_count++;
+
+        if (snap_added > 0) sb_append_str(&mf, ",\n");
+        const char *ext_kind = (strcmp(s->kind, "ram") == 0) ? "live_ram" :
+                               (strcmp(s->kind, "manual") == 0) ? "manual" : "disk";
+        int slot_num = -1;
+        if (strcmp(s->kind, "manual") == 0) {
+            int sidx = slot_index_from_name(s->slot);
+            if (sidx >= 1) slot_num = sidx - 1;
+        }
+        int64_t eff_ts = snap_effective_ts(s);
+
+        sb_append_str(&mf, "    {\"archive_path\":");
+        sb_append_json_str(&mf, e->arc_name);
+        sb_append_str(&mf, ",\"id\":");
+        sb_append_json_str(&mf, s->id);
+        sb_append_str(&mf, ",\"kind\":");
+        sb_append_json_str(&mf, ext_kind);
+        if (slot_num >= 0) sb_appendf(&mf, ",\"slot\":%d", slot_num);
+        else sb_append_str(&mf, ",\"slot\":null");
+        sb_append_str(&mf, ",\"slot_name\":");
+        sb_append_json_str(&mf, s->slot);
+        sb_append_str(&mf, ",\"mission\":");
+        sb_append_json_str(&mf, s->game_title);
+        sb_append_str(&mf, ",\"tag\":");
+        sb_append_json_str(&mf, s->label);
+        sb_appendf(&mf, ",\"ts\":%" PRId64 ",\"pinned\":%s,\"size\":%" PRIu32 ",\"hash\":\"%016" PRIx64 "\"}",
+                   eff_ts, s->pinned ? "true" : "false", e->size, s->hash);
+
+        snap_added++;
+        total_snap_bytes += (uint64_t)e->size;
+    }
+    free(snaps_copy);
+
+    if (!oversized && snap_added > 0) {
+        /* For scope=all, include saved settings.conf and snapshots.db under config/ */
+        if (!scope_keepers) {
+            static const struct { const char *src; const char *arc; } extras[2] = {
+                { SETTINGS_FILE, "config/settings.conf" },
+                { METADATA_FILE, "config/snapshots.db" }
+            };
+            for (int x = 0; x < 2; x++) {
+                struct stat est;
+                if (stat(extras[x].src, &est) == 0 && S_ISREG(est.st_mode) &&
+                    (uint64_t)est.st_size <= ZIP32_MAX_ARCHIVE_BYTES) {
+                    zip_entry_t *e = &entries[entry_count++];
+                    snprintf(e->arc_name, sizeof(e->arc_name), "%s", extras[x].arc);
+                    snprintf(e->disk_path, sizeof(e->disk_path), "%s", extras[x].src);
+                    e->mem_data = NULL;
+                    e->size = (uint32_t)est.st_size;
+                    e->name_len = (uint16_t)strlen(e->arc_name);
+                    zip_encode_dos_time((int64_t)est.st_mtim.tv_sec, &e->dos_time, &e->dos_date);
+                }
+            }
+        }
+
+        sb_appendf(&mf, "\n  ],\n  \"count\": %zu,\n  \"total_snapshot_bytes\": %" PRIu64 "\n}\n",
+                   snap_added, total_snap_bytes);
+
+        zip_entry_t *me = &entries[entry_count++];
+        snprintf(me->arc_name, sizeof(me->arc_name), "manifest.json");
+        me->disk_path[0] = '\0';
+        me->mem_data = (const uint8_t *)(mf.data ? mf.data : "{}");
+        me->size = (uint32_t)(mf.data ? mf.len : 2);
+        me->name_len = (uint16_t)strlen(me->arc_name);
+        zip_encode_dos_time((int64_t)now, &me->dos_time, &me->dos_date);
+    }
+
+    /* Compute exact upfront Content-Length & enforce ZIP32 4 GiB limit */
+    uint64_t lfh_total = 0;
+    uint64_t cd_total = 0;
+    for (size_t i = 0; i < entry_count; i++) {
+        lfh_total += 30ULL + (uint64_t)entries[i].name_len + (uint64_t)entries[i].size;
+        cd_total  += 46ULL + (uint64_t)entries[i].name_len;
+    }
+    uint64_t archive_total = lfh_total + cd_total + 22ULL;
+
+    if (oversized || entry_count > 65535 || archive_total > ZIP32_MAX_ARCHIVE_BYTES) {
+        sb_free(&mf);
+        free(entries);
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        http_send_json_msg(client_fd, 413, "Payload Too Large", 0,
+                           "Archive exceeds the 4 GiB ZIP32 limit. Prune old autosaves or use Download Pinned & Manual.");
+        close(client_fd);
+        return NULL;
+    }
+
+    if (snap_added == 0) {
+        sb_free(&mf);
+        free(entries);
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        http_send_json_msg(client_fd, 404, "Not Found", 0, "No snapshot files found on disk for export.");
+        close(client_fd);
+        return NULL;
+    }
+
+    uint8_t *io_buf = (uint8_t *)malloc(ZIP_IO_BUF_SIZE);
+    if (!io_buf) {
+        sb_free(&mf);
+        free(entries);
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, "Out of memory allocating ZIP stream buffer");
+        close(client_fd);
+        return NULL;
+    }
+
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char dl_name[96];
+    snprintf(dl_name, sizeof(dl_name), "gta6-rewind-%s-%04d%02d%02d-%02d%02d%02d.zip",
+             scope_str,
+             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/zip\r\n"
+                        "Content-Disposition: attachment; filename=\"%s\"\r\n"
+                        "Content-Length: %" PRIu64 "\r\n"
+                        "Cache-Control: no-store\r\n"
+                        "Connection: close\r\n"
+                        "\r\n",
+                        dl_name, archive_total);
+
+    int ok = (hlen > 0 && send_all_sock(client_fd, hdr, (size_t)hlen) == 0);
+    uint64_t offset = 0;
+
+    for (size_t i = 0; i < entry_count && ok; i++) {
+        zip_entry_t *e = &entries[i];
+        e->lfh_offset = (uint32_t)offset;
+
+        if (e->mem_data != NULL) {
+            e->crc32 = crc32_update(0U, e->mem_data, e->size);
+            if (zip_emit_lfh(client_fd, e) != 0 ||
+                (e->size > 0 && send_all_sock(client_fd, e->mem_data, e->size) != 0)) {
+                ok = 0;
+                break;
+            }
+        } else {
+            int ffd = open(e->disk_path, O_RDONLY);
+            if (ffd < 0) {
+                ok = 0;
+                break;
+            }
+
+            /* Pass 1: Quick 64 KB buffered read to compute exact IEEE CRC-32 */
+            uint32_t crc = 0U;
+            uint64_t rem = e->size;
+            while (rem > 0) {
+                size_t want = (rem > ZIP_IO_BUF_SIZE) ? ZIP_IO_BUF_SIZE : (size_t)rem;
+                ssize_t r = read(ffd, io_buf, want);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    ok = 0;
+                    break;
+                }
+                if (r == 0) {
+                    ok = 0;
+                    break;
+                }
+                crc = crc32_update(crc, io_buf, (size_t)r);
+                rem -= (uint64_t)r;
+            }
+
+            if (!ok || lseek(ffd, 0, SEEK_SET) != 0) {
+                close(ffd);
+                ok = 0;
+                break;
+            }
+
+            e->crc32 = crc;
+            if (zip_emit_lfh(client_fd, e) != 0) {
+                close(ffd);
+                ok = 0;
+                break;
+            }
+
+            /* Pass 2: Stream file payload in 64 KB chunks */
+            rem = e->size;
+            while (rem > 0) {
+                size_t want = (rem > ZIP_IO_BUF_SIZE) ? ZIP_IO_BUF_SIZE : (size_t)rem;
+                ssize_t r = read(ffd, io_buf, want);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    ok = 0;
+                    break;
+                }
+                if (r == 0) {
+                    ok = 0;
+                    break;
+                }
+                if (send_all_sock(client_fd, io_buf, (size_t)r) != 0) {
+                    ok = 0;
+                    break;
+                }
+                rem -= (uint64_t)r;
+            }
+            close(ffd);
+        }
+
+        if (ok) {
+            offset += 30ULL + (uint64_t)e->name_len + (uint64_t)e->size;
+        }
+    }
+
+    if (ok) {
+        uint32_t cd_offset = (uint32_t)offset;
+        uint64_t cd_written = 0;
+        for (size_t i = 0; i < entry_count && ok; i++) {
+            if (zip_emit_cdfh(client_fd, &entries[i]) != 0) {
+                ok = 0;
+                break;
+            }
+            cd_written += 46ULL + (uint64_t)entries[i].name_len;
+        }
+        if (ok) {
+            (void)zip_emit_eocd(client_fd, (uint16_t)entry_count, (uint32_t)cd_written, cd_offset);
+        }
+    }
+
+    free(io_buf);
+    sb_free(&mf);
+    free(entries);
+
+    pthread_mutex_lock(&g_mutex);
+    if (g_export_in_progress > 0) g_export_in_progress--;
+    if (ok) {
+        char sz_str[32];
+        format_bytes(archive_total, sz_str, sizeof(sz_str));
+        set_last_event_locked("Exported %s ZIP (%zu saves, %s)", scope_str, snap_added, sz_str);
+    }
+    pthread_mutex_unlock(&g_mutex);
+
+    close(client_fd);
+    return NULL;
+}
+
+static int dispatch_api_export_zip(int client_fd, const char *query) {
+    char scope[24] = {0};
+    int scope_keepers = 0;
+    if (form_get_param(query, "scope", scope, sizeof(scope)) && scope[0]) {
+        if (strcmp(scope, "keepers") == 0) {
+            scope_keepers = 1;
+        } else if (strcmp(scope, "all") == 0) {
+            scope_keepers = 0;
+        } else {
+            http_send_json_msg(client_fd, 400, "Bad Request", 0,
+                               "Invalid scope parameter (use scope=all or scope=keepers)");
+            return 0;
+        }
+    }
+
+    zip_export_job_t *job = (zip_export_job_t *)malloc(sizeof(zip_export_job_t));
+    if (!job) {
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, "Out of memory");
+        return 0;
+    }
+    job->client_fd = client_fd;
+    job->scope_keepers = scope_keepers;
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    int rc = pthread_create(&tid, &attr, zip_export_thread_fn, job);
+    pthread_attr_destroy(&attr);
+
+    if (rc != 0) {
+        free(job);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0,
+                           "Failed to launch ZIP export thread");
+        return 0;
+    }
+    return 1; /* client_fd ownership transferred to zip_export_thread_fn */
+}
+
+/* -------------------------------------------------------------------------
+ * Streaming Checkpoint Import (POST /api/import-snapshot)
+ * - Streams raw binary request body in 64 KB chunks to .tmp (zero full-file RAM buffer)
+ * - Computes XXH64 + inspects ASAV header while streaming
+ * - Strict ASAV validation for kind=live_ram, conflict=rename|replace|skip, atomic rename()
+ * ------------------------------------------------------------------------- */
+
+static bool snap_tag_exists_locked(const char *tag, int ignore_idx) {
+    if (!tag || !tag[0]) return false;
+    for (size_t i = 0; i < g_snap_count; i++) {
+        if ((int)i == ignore_idx) continue;
+        if (g_snaps[i].label[0] && strcasecmp(g_snaps[i].label, tag) == 0) return true;
+    }
+    return false;
+}
+
+static int find_snap_by_tag_locked(const char *tag) {
+    if (!tag || !tag[0]) return -1;
+    for (size_t i = 0; i < g_snap_count; i++) {
+        if (g_snaps[i].label[0] && strcasecmp(g_snaps[i].label, tag) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int find_snap_by_hash_locked(uint64_t hash) {
+    for (size_t i = 0; i < g_snap_count; i++) {
+        if (g_snaps[i].hash == hash) return (int)i;
+    }
+    return -1;
+}
+
+static void make_unique_import_tag_locked(const char *base_tag, char *out_tag, size_t out_sz) {
+    snprintf(out_tag, out_sz, "%s", base_tag);
+    if (!out_tag[0] || !snap_tag_exists_locked(out_tag, -1)) return;
+
+    char cand[MAX_LABEL_LEN + 1];
+    size_t blen = strlen(base_tag);
+    int has_imp_suffix = (blen >= 11 && strcasecmp(base_tag + blen - 11, " (Imported)") == 0);
+
+    if (!has_imp_suffix) {
+        size_t max_base = (out_sz > 12) ? (out_sz - 12) : 0;
+        snprintf(cand, sizeof(cand), "%.*s (Imported)", (int)max_base, base_tag);
+        if (!snap_tag_exists_locked(cand, -1)) {
+            snprintf(out_tag, out_sz, "%s", cand);
+            return;
+        }
+    }
+
+    for (int n = 2; n < 1000; n++) {
+        char suf[16];
+        snprintf(suf, sizeof(suf), " (%d)", n);
+        size_t slen = strlen(suf);
+        size_t max_base = (out_sz > slen + 1) ? (out_sz - slen - 1) : 0;
+        snprintf(cand, sizeof(cand), "%.*s%s", (int)max_base, base_tag, suf);
+        if (!snap_tag_exists_locked(cand, -1)) {
+            snprintf(out_tag, out_sz, "%s", cand);
+            return;
+        }
+    }
+}
+
+static void handle_api_import_snapshot(int client_fd,
+                                       const char *query,
+                                       uint64_t content_len,
+                                       const uint8_t *initial_data,
+                                       size_t initial_len) {
+    if (content_len == 0) {
+        http_send_json_msg(client_fd, 400, "Bad Request", 0, "Empty upload body (Content-Length must be > 0)");
+        return;
+    }
+    if (content_len > MAX_IMPORT_BYTES) {
+        http_send_json_msg(client_fd, 413, "Payload Too Large", 0,
+                           "Snapshot exceeds 64 MB maximum single-file import limit");
+        return;
+    }
+
+    char kind_param[24] = "auto";
+    char slot_param[48] = {0};
+    char raw_mission[256] = {0};
+    char raw_tag[256] = {0};
+    char ts_param[32] = {0};
+    char pinned_param[16] = {0};
+    char conflict_param[24] = "rename";
+    char replace_id[MAX_ID_LEN + 8] = {0};
+
+    form_get_param(query, "kind", kind_param, sizeof(kind_param));
+    int has_slot_param = form_get_param(query, "slot", slot_param, sizeof(slot_param)) ? 1 : 0;
+    form_get_param(query, "mission", raw_mission, sizeof(raw_mission));
+    form_get_param(query, "tag", raw_tag, sizeof(raw_tag));
+    form_get_param(query, "ts", ts_param, sizeof(ts_param));
+    form_get_param(query, "pinned", pinned_param, sizeof(pinned_param));
+    form_get_param(query, "conflict", conflict_param, sizeof(conflict_param));
+    form_get_param(query, "replace_id", replace_id, sizeof(replace_id));
+
+    int req_kind = 0; /* 0 = auto, 1 = live_ram, 2 = disk, 3 = manual */
+    if (strcasecmp(kind_param, "auto") == 0 || kind_param[0] == '\0') req_kind = 0;
+    else if (strcasecmp(kind_param, "live_ram") == 0 || strcasecmp(kind_param, "ram") == 0) req_kind = 1;
+    else if (strcasecmp(kind_param, "disk") == 0) req_kind = 2;
+    else if (strcasecmp(kind_param, "manual") == 0) req_kind = 3;
+    else {
+        http_send_json_msg(client_fd, 400, "Bad Request", 0, "Invalid kind (use auto, live_ram, disk, or manual)");
+        return;
+    }
+
+    int slot_num = -1;
+    if (has_slot_param && slot_param[0] && strcasecmp(slot_param, "null") != 0) {
+        if (isdigit((unsigned char)slot_param[0])) {
+            slot_num = atoi(slot_param);
+        } else {
+            int sidx = slot_index_from_name(slot_param);
+            if (sidx >= 1) slot_num = sidx - 1;
+        }
+        if (slot_num < 0 || slot_num >= MANUAL_SLOT_COUNT) {
+            http_send_json_msg(client_fd, 400, "Bad Request", 0, "Manual slot must be between 0 and 14");
+            return;
+        }
+    }
+    if (req_kind == 3 && slot_num < 0) slot_num = 0;
+
+    int conflict_mode = 0; /* 0 = rename, 1 = replace, 2 = skip */
+    if (strcasecmp(conflict_param, "rename") == 0 || conflict_param[0] == '\0') conflict_mode = 0;
+    else if (strcasecmp(conflict_param, "replace") == 0) conflict_mode = 1;
+    else if (strcasecmp(conflict_param, "skip") == 0) conflict_mode = 2;
+    else {
+        http_send_json_msg(client_fd, 400, "Bad Request", 0, "Invalid conflict mode (use rename, replace, or skip)");
+        return;
+    }
+
+    int req_pinned = (strcmp(pinned_param, "1") == 0 || strcasecmp(pinned_param, "true") == 0) ? 1 : 0;
+    int64_t req_ts = ts_param[0] ? (int64_t)strtoll(ts_param, NULL, 10) : 0;
+    if (req_ts < 946684800LL || req_ts > 4102444800LL) req_ts = 0;
+
+    char clean_mission[MAX_TITLE_LEN + 1] = {0};
+    char clean_tag[MAX_LABEL_LEN + 1] = {0};
+    sanitize_text(raw_mission, clean_mission, sizeof(clean_mission));
+    sanitize_text(raw_tag, clean_tag, sizeof(clean_tag));
+
+    struct timeval tv_rcv = { .tv_sec = 120, .tv_usec = 0 };
+    struct timeval tv_snd = { .tv_sec = 30, .tv_usec = 0 };
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof(tv_rcv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
+
+    static unsigned long g_import_seq = 0;
+    unsigned long my_seq = 0;
+    pthread_mutex_lock(&g_mutex);
+    g_export_in_progress++;
+    my_seq = ++g_import_seq;
+    pthread_mutex_unlock(&g_mutex);
+
+    char tmp_path[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/import_%" PRId64 "_%lu.tmp",
+             BASE_DIR, monotonic_ms(), my_seq);
+
+    int tmp_fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (tmp_fd < 0) {
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, "Failed creating temporary import file");
+        return;
+    }
+
+    uint8_t *io_buf = (uint8_t *)malloc(ZIP_IO_BUF_SIZE);
+    if (!io_buf) {
+        close(tmp_fd);
+        unlink(tmp_path);
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, "Out of memory allocating import stream buffer");
+        return;
+    }
+
+    xxh64_state_t xxh;
+    xxh64_init(&xxh, 0);
+    uint8_t hdr_buf[256];
+    size_t hdr_got = 0;
+    uint64_t written = 0;
+    int io_err = 0;
+
+    /* Consume any body bytes already read with the HTTP header packet */
+    if (initial_len > 0) {
+        size_t take = initial_len;
+        if ((uint64_t)take > content_len) take = (size_t)content_len;
+        if (hdr_got < sizeof(hdr_buf)) {
+            size_t hcopy = sizeof(hdr_buf) - hdr_got;
+            if (take < hcopy) hcopy = take;
+            memcpy(hdr_buf + hdr_got, initial_data, hcopy);
+            hdr_got += hcopy;
+        }
+        xxh64_update(&xxh, initial_data, take);
+        if (write_all_fd(tmp_fd, initial_data, take) != 0) io_err = EIO;
+        else written += (uint64_t)take;
+    }
+
+    /* Stream remaining bytes from socket in 64 KB chunks */
+    while (io_err == 0 && written < content_len) {
+        uint64_t rem = content_len - written;
+        size_t want = (rem > ZIP_IO_BUF_SIZE) ? ZIP_IO_BUF_SIZE : (size_t)rem;
+        ssize_t n = recv(client_fd, io_buf, want, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            io_err = errno ? errno : EIO;
+            break;
+        }
+        if (n == 0) {
+            io_err = EPIPE;
+            break;
+        }
+        if (hdr_got < sizeof(hdr_buf)) {
+            size_t hcopy = sizeof(hdr_buf) - hdr_got;
+            if ((size_t)n < hcopy) hcopy = (size_t)n;
+            memcpy(hdr_buf + hdr_got, io_buf, hcopy);
+            hdr_got += hcopy;
+        }
+        xxh64_update(&xxh, io_buf, (size_t)n);
+        if (write_all_fd(tmp_fd, io_buf, (size_t)n) != 0) {
+            io_err = EIO;
+            break;
+        }
+        written += (uint64_t)n;
+    }
+
+    free(io_buf);
+    if (io_err == 0 && fsync(tmp_fd) != 0) io_err = errno ? errno : EIO;
+    close(tmp_fd);
+
+    if (io_err != 0 || written != content_len) {
+        unlink(tmp_path);
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        char emsg[160];
+        snprintf(emsg, sizeof(emsg),
+                 "Incomplete upload stream (received %" PRIu64 "/%" PRIu64 " bytes, err %d)",
+                 written, content_len, io_err);
+        http_send_json_msg(client_fd, 400, "Bad Request", 0, emsg);
+        return;
+    }
+
+    uint64_t file_hash = xxh64_digest(&xxh);
+    int has_asav = (hdr_got >= 4 && memcmp(hdr_buf, "ASAV", 4) == 0);
+    int64_t asav_ts = 0;
+    char asav_title[MAX_TITLE_LEN + 1] = {0};
+    if (has_asav) {
+        parse_asav_header(hdr_buf, hdr_got, &asav_ts, asav_title, sizeof(asav_title));
+    }
+
+    /* Strict safety guard: never register a non-ASAV file as Live RAM */
+    if (req_kind == 1 && !has_asav) {
+        unlink(tmp_path);
+        pthread_mutex_lock(&g_mutex);
+        if (g_export_in_progress > 0) g_export_in_progress--;
+        pthread_mutex_unlock(&g_mutex);
+        http_send_json_msg(client_fd, 400, "Bad Request", 0,
+                           "Invalid Live RAM file: missing ASAV header. Select Disk Autosave or Manual Save instead.");
+        return;
+    }
+
+    const char *internal_kind = "auto";
+    const char *ext_kind = "disk";
+    char slot_name[MAX_SLOT_LEN + 1];
+
+    if (req_kind == 1 || (req_kind == 0 && has_asav)) {
+        internal_kind = "ram";
+        ext_kind = "live_ram";
+        snprintf(slot_name, sizeof(slot_name), "ram_import");
+    } else if (req_kind == 3 || (req_kind == 0 && slot_num >= 0)) {
+        internal_kind = "manual";
+        ext_kind = "manual";
+        snprintf(slot_name, sizeof(slot_name), "sdimg_SAVEDATASARC%04d", (slot_num >= 0) ? slot_num : 0);
+    } else {
+        internal_kind = "auto";
+        ext_kind = "disk";
+        snprintf(slot_name, sizeof(slot_name), "%s", AUTO_SLOT_NAME);
+    }
+
+    time_t now = time(NULL);
+    int64_t eff_ts = (req_ts > 0) ? req_ts : (asav_ts > 0 ? asav_ts : (int64_t)now);
+
+    char final_mission[MAX_TITLE_LEN + 1] = {0};
+    if (clean_mission[0]) {
+        snprintf(final_mission, sizeof(final_mission), "%s", clean_mission);
+    } else if (asav_title[0]) {
+        snprintf(final_mission, sizeof(final_mission), "%s", asav_title);
+    } else if (strcmp(internal_kind, "auto") == 0) {
+        format_disk_backup_title(eff_ts, NULL, final_mission, sizeof(final_mission));
+    }
+
+    char final_id[MAX_ID_LEN + 1] = {0};
+    char final_tag[MAX_LABEL_LEN + 1] = {0};
+
+    pthread_mutex_lock(&g_mutex);
+
+    if (conflict_mode == 2) {
+        int dup_h = find_snap_by_hash_locked(file_hash);
+        int dup_r = (replace_id[0] && is_valid_snap_id(replace_id)) ? find_snapshot_idx_locked(replace_id) : -1;
+        int dup_t = clean_tag[0] ? find_snap_by_tag_locked(clean_tag) : -1;
+        if (dup_h >= 0 || dup_r >= 0 || dup_t >= 0) {
+            unlink(tmp_path);
+            if (g_export_in_progress > 0) g_export_in_progress--;
+            pthread_mutex_unlock(&g_mutex);
+            static const char skip_json[] = "{\"ok\":true,\"status\":\"skipped\",\"reason\":\"duplicate\"}";
+            http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
+                               skip_json, sizeof(skip_json) - 1);
+            return;
+        }
+    }
+
+    int replace_idx = -1;
+    if (conflict_mode == 1) {
+        if (replace_id[0] && is_valid_snap_id(replace_id)) {
+            replace_idx = find_snapshot_idx_locked(replace_id);
+        }
+        if (replace_idx < 0 && clean_tag[0]) {
+            replace_idx = find_snap_by_tag_locked(clean_tag);
+        }
+    }
+
+    if (replace_idx >= 0) {
+        snapshot_t *old = &g_snaps[replace_idx];
+        char old_path[512];
+        snap_file_path_for(old->kind, old->id, old_path, sizeof(old_path));
+
+        if (strcmp(old->kind, internal_kind) == 0) {
+            snprintf(final_id, sizeof(final_id), "%s", old->id);
+        } else if (strcmp(internal_kind, "ram") == 0) {
+            generate_ram_snap_id_locked((time_t)eff_ts, file_hash, final_id, sizeof(final_id));
+        } else {
+            slot_watch_t tmp_sw;
+            memset(&tmp_sw, 0, sizeof(tmp_sw));
+            tmp_sw.is_manual = (strcmp(internal_kind, "manual") == 0) ? 1 : 0;
+            tmp_sw.manual_idx = (slot_num >= 0) ? slot_num : 0;
+            generate_disk_snap_id_locked((time_t)eff_ts, &tmp_sw, final_id, sizeof(final_id));
+        }
+
+        char final_path[512];
+        snap_file_path_for(internal_kind, final_id, final_path, sizeof(final_path));
+        if (rename(tmp_path, final_path) != 0) {
+            int rerr = errno;
+            unlink(tmp_path);
+            if (g_export_in_progress > 0) g_export_in_progress--;
+            pthread_mutex_unlock(&g_mutex);
+            char emsg[128];
+            snprintf(emsg, sizeof(emsg), "Failed moving imported file into place (errno %d)", rerr);
+            http_send_json_msg(client_fd, 500, "Internal Server Error", 0, emsg);
+            return;
+        }
+        if (strcmp(old_path, final_path) != 0) unlink(old_path);
+
+        snprintf(final_tag, sizeof(final_tag), "%s", clean_tag);
+        snprintf(old->id, sizeof(old->id), "%s", final_id);
+        old->timestamp = (int64_t)now;
+        old->save_ts = eff_ts;
+        old->size = written;
+        old->hash = file_hash;
+        old->pinned = req_pinned;
+        snprintf(old->kind, sizeof(old->kind), "%s", internal_kind);
+        snprintf(old->slot, sizeof(old->slot), "%s", slot_name);
+        snprintf(old->game_title, sizeof(old->game_title), "%s", final_mission);
+        snprintf(old->label, sizeof(old->label), "%s", final_tag);
+    } else {
+        if (strcmp(internal_kind, "ram") == 0) {
+            generate_ram_snap_id_locked((time_t)eff_ts, file_hash, final_id, sizeof(final_id));
+        } else {
+            slot_watch_t tmp_sw;
+            memset(&tmp_sw, 0, sizeof(tmp_sw));
+            tmp_sw.is_manual = (strcmp(internal_kind, "manual") == 0) ? 1 : 0;
+            tmp_sw.manual_idx = (slot_num >= 0) ? slot_num : 0;
+            generate_disk_snap_id_locked((time_t)eff_ts, &tmp_sw, final_id, sizeof(final_id));
+        }
+
+        make_unique_import_tag_locked(clean_tag, final_tag, sizeof(final_tag));
+
+        char final_path[512];
+        snap_file_path_for(internal_kind, final_id, final_path, sizeof(final_path));
+        if (rename(tmp_path, final_path) != 0) {
+            int rerr = errno;
+            unlink(tmp_path);
+            if (g_export_in_progress > 0) g_export_in_progress--;
+            pthread_mutex_unlock(&g_mutex);
+            char emsg[128];
+            snprintf(emsg, sizeof(emsg), "Failed moving imported file into place (errno %d)", rerr);
+            http_send_json_msg(client_fd, 500, "Internal Server Error", 0, emsg);
+            return;
+        }
+
+        snapshot_t s;
+        memset(&s, 0, sizeof(s));
+        snprintf(s.id, sizeof(s.id), "%s", final_id);
+        s.timestamp = (int64_t)now;
+        s.save_ts = eff_ts;
+        s.size = written;
+        s.hash = file_hash;
+        s.pinned = req_pinned;
+        snprintf(s.kind, sizeof(s.kind), "%s", internal_kind);
+        snprintf(s.slot, sizeof(s.slot), "%s", slot_name);
+        snprintf(s.game_title, sizeof(s.game_title), "%s", final_mission);
+        snprintf(s.label, sizeof(s.label), "%s", final_tag);
+
+        if (add_snapshot_mem_locked(&s) != 0) {
+            unlink(final_path);
+            if (g_export_in_progress > 0) g_export_in_progress--;
+            pthread_mutex_unlock(&g_mutex);
+            http_send_json_msg(client_fd, 500, "Internal Server Error", 0, "Out of memory storing imported snapshot");
+            return;
+        }
+    }
+
+    sort_snapshots_locked();
+    save_snapshots_locked();
+    if (g_export_in_progress > 0) g_export_in_progress--;
+
+    char sz_str[32];
+    format_bytes(written, sz_str, sizeof(sz_str));
+    const char *disp = final_tag[0] ? final_tag : (final_mission[0] ? final_mission : final_id);
+    set_last_event_locked("Imported %s (%s, %s)", disp, ext_kind, sz_str);
+    pthread_mutex_unlock(&g_mutex);
+
+    strbuf_t resp;
+    sb_init(&resp);
+    sb_append_str(&resp, "{\"ok\":true,\"status\":\"imported\",\"id\":");
+    sb_append_json_str(&resp, final_id);
+    sb_append_str(&resp, ",\"kind\":");
+    sb_append_json_str(&resp, ext_kind);
+    sb_append_str(&resp, ",\"tag\":");
+    sb_append_json_str(&resp, final_tag);
+    sb_appendf(&resp, ",\"size\":%" PRIu64 ",\"hash\":\"%016" PRIx64 "\"}", written, file_hash);
+    http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
+                       resp.data ? resp.data : "{}", resp.len);
+    sb_free(&resp);
 }
 
 static void handle_pldmgr_payloads_json(int client_fd, const char *host_hdr) {
@@ -5375,8 +6603,8 @@ static void handle_pldmgr_payloads_json(int client_fd, const char *host_hdr) {
                        "\"url\":\"http://%s/pldmgr/gta6-rewind.elf\","
                        "\"version\":\"" APP_VERSION "\","
                        "\"category\":\"Game Mods\","
-                       "\"description\":\"Live mid-session RAM & manual save rewind daemon for GTA VI (PPSA38500).\","
-                       "\"author\":\"Local\","
+                       "\"description\":\"Live mid-session RAM & manual save rewind tool for GTA VI (PPSA38500).\","
+                       "\"author\":\"m97khaled\","
                        "\"icon_key\":\"gta6-rewind\""
                        "}]}\n",
                        host);
@@ -5455,15 +6683,14 @@ static void *client_thread_fn(void *arg) {
     }
 
     size_t hdr_len = (size_t)(hdr_end - req) + 4;
-    size_t content_len = 0;
+    uint64_t raw_content_len = 0;
     char host_hdr[128] = {0};
     const char *p = req;
     while (p < hdr_end) {
         const char *eol = strstr(p, "\r\n");
         if (!eol || eol > hdr_end) break;
         if (strncasecmp(p, "Content-Length:", 15) == 0) {
-            content_len = (size_t)strtoull(p + 15, NULL, 10);
-            if (content_len > MAX_HTTP_BODY) content_len = MAX_HTTP_BODY;
+            raw_content_len = (uint64_t)strtoull(p + 15, NULL, 10);
         } else if (strncasecmp(p, "Host:", 5) == 0) {
             const char *v = p + 5;
             while (v < eol && (*v == ' ' || *v == '\t')) v++;
@@ -5475,18 +6702,6 @@ static void *client_thread_fn(void *arg) {
         }
         p = eol + 2;
     }
-
-    while (total_read < hdr_len + content_len) {
-        size_t want = (hdr_len + content_len) - total_read;
-        ssize_t n = recv(client_fd, req + total_read, want, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        total_read += (size_t)n;
-    }
-    req[total_read] = '\0';
 
     char method[16] = {0};
     char target[1024] = {0};
@@ -5505,8 +6720,32 @@ static void *client_thread_fn(void *arg) {
         query = "";
     }
 
+    /* Streaming large binary upload endpoint: never buffer full body in RAM */
+    if (strcmp(method, "POST") == 0 && strcmp(target, "/api/import-snapshot") == 0) {
+        size_t init_body_len = (total_read > hdr_len) ? (total_read - hdr_len) : 0;
+        handle_api_import_snapshot(client_fd, query, raw_content_len,
+                                   (const uint8_t *)(req + hdr_len), init_body_len);
+        free(req);
+        close(client_fd);
+        return NULL;
+    }
+
+    size_t content_len = (raw_content_len > MAX_HTTP_BODY) ? MAX_HTTP_BODY : (size_t)raw_content_len;
+    while (total_read < hdr_len + content_len) {
+        size_t want = (hdr_len + content_len) - total_read;
+        ssize_t n = recv(client_fd, req + total_read, want, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total_read += (size_t)n;
+    }
+    req[total_read] = '\0';
+
     const char *body = (total_read > hdr_len) ? (req + hdr_len) : "";
 
+    int transferred_fd = 0;
     if (strcmp(method, "GET") == 0 && (strcmp(target, "/") == 0 || strcmp(target, "/index.html") == 0)) {
         http_send_response(client_fd, 200, "OK", "text/html; charset=utf-8",
                            WEBUI_HTML, sizeof(WEBUI_HTML) - 1);
@@ -5527,6 +6766,8 @@ static void *client_thread_fn(void *arg) {
         handle_api_status(client_fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/download") == 0) {
         handle_api_download(client_fd, query);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/export-zip") == 0) {
+        transferred_fd = dispatch_api_export_zip(client_fd, query);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/ram-dump") == 0) {
         handle_api_ram_dump(client_fd, query);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/ram-dmap-test") == 0) {
@@ -5561,6 +6802,8 @@ static void *client_thread_fn(void *arg) {
         handle_api_usb_export_pinned(client_fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/settings") == 0) {
         handle_api_settings(client_fd, query, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/pause-toggle") == 0) {
+        handle_api_pause_toggle(client_fd, query, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/shutdown") == 0) {
         handle_api_shutdown(client_fd, query, body);
     } else {
@@ -5568,7 +6811,7 @@ static void *client_thread_fn(void *arg) {
     }
 
     free(req);
-    close(client_fd);
+    if (!transferred_fd) close(client_fd);
     return NULL;
 }
 
@@ -5659,6 +6902,7 @@ int main(void) {
     signal(SIGTERM, on_shutdown_signal);
     signal(SIGINT, on_shutdown_signal);
 
+    crc32_init_table();
     init_pldmgr_icons_json();
 
     /* 1. Single-instance lock with graceful self-replace on port 18460 */
@@ -5748,8 +6992,8 @@ int main(void) {
     load_undo_meta_locked();
     load_ram_undo_meta_locked();
     load_snapshots_locked();
-    set_last_event_locked("Started v" APP_VERSION " (Live DMAP Rewind + USB Backup + Auto-Replace)");
-    int initial_toasts = g_settings.toasts_enabled;
+    set_last_event_locked("Started v" APP_VERSION " (Live DMAP Rewind + ZIP Import/Export + Pause Alerts)");
+    int init_paused = g_settings.auto_capture_paused;
     pthread_mutex_unlock(&g_mutex);
 
     /* 3. Launch disk watcher & live RAM watcher threads */
@@ -5775,8 +7019,8 @@ int main(void) {
     }
     pthread_attr_destroy(&wattr);
 
-    send_ps5_toast_if_enabled(initial_toasts,
-                              "GTA6 Rewind v" APP_VERSION " active: http://%s:%d", g_ps5_ip, HTTP_PORT);
+    ps5_notify_always("GTA VI Rewind v" APP_VERSION " active: http://%s:%d%s",
+                      g_ps5_ip, HTTP_PORT, init_paused ? " (Auto-saves PAUSED)" : "");
 
     /* 4. Accept loop spawning detached pthread per connection */
     pthread_attr_t cattr;
