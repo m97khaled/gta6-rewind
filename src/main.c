@@ -33,12 +33,13 @@
 #include <ps5/mdbg.h>
 
 #include "webui.h"
+#include "tile_icon_png.h"
 
 /* -------------------------------------------------------------------------
  * Configuration & Constants
  * ------------------------------------------------------------------------- */
 
-#define APP_VERSION           "3.3.2"
+#define APP_VERSION           "3.4.1"
 #define PLDMGR_FALLBACK_HOST  "192.168.1.111:18460"
 #define ZIP_IO_BUF_SIZE       (64U * 1024U)
 #define ZIP32_MAX_ARCHIVE_BYTES 0xF0000000ULL
@@ -147,6 +148,33 @@ _Static_assert(sizeof(notify_request_t) == 3120, "notify_request_t must be 3120 
 int sceKernelSendNotificationRequest(int device, notify_request_t *req, size_t size, int blocking);
 int sceKernelGetAppInfo(pid_t pid, void *info);
 
+/* libSceAppInstUtil (FW 12.40 safe: TitleDir resolved lazily via kernel_dynlib_resolve) */
+int sceAppInstUtilInitialize(void);
+int sceAppInstUtilAppInstallAll(void *arg);
+int sceAppInstUtilAppUnInstall(const char *title_id);
+int sceAppInstUtilAppExists(const char *title_id, int *exists);
+
+#define MEDIA_TILE_TITLE_ID   "GTAR00001"
+#define MEDIA_TILE_APP_DIR    "/user/app/GTAR00001"
+#define MEDIA_TILE_SYS_DIR    "/user/app/GTAR00001/sce_sys"
+#define MEDIA_TILE_PARAM_PATH "/user/app/GTAR00001/sce_sys/param.json"
+#define MEDIA_TILE_ICON_PATH  "/user/app/GTAR00001/sce_sys/icon0.png"
+#define MEDIA_TILE_URL        "http://127.0.0.1:18460/"
+#define APPINST_ERR_ALREADY_INSTALLED ((int)0x80990002U)
+
+static const char MEDIA_TILE_PARAM_JSON[] =
+"{\n"
+"  \"titleId\": \"GTAR00001\",\n"
+"  \"applicationCategoryType\": 65536,\n"
+"  \"deeplinkUri\": \"http://127.0.0.1:18460/\",\n"
+"  \"localizedParameters\": {\n"
+"    \"defaultLanguage\": \"en-US\",\n"
+"    \"en-US\": {\n"
+"      \"titleName\": \"GTA VI Rewind\"\n"
+"    }\n"
+"  }\n"
+"}\n";
+
 /* -------------------------------------------------------------------------
  * Custom Logo (128x128 Vice-City SVG), PWA Manifest & Payload Manager Repo
  * ------------------------------------------------------------------------- */
@@ -161,6 +189,12 @@ static const char PWA_MANIFEST_JSON[] =
 "  \"background_color\": \"#0d1117\",\n"
 "  \"theme_color\": \"#0d1117\",\n"
 "  \"icons\": [\n"
+"    {\n"
+"      \"src\": \"/icon.png\",\n"
+"      \"sizes\": \"512x512\",\n"
+"      \"type\": \"image/png\",\n"
+"      \"purpose\": \"any maskable\"\n"
+"    },\n"
 "    {\n"
 "      \"src\": \"/icon.svg\",\n"
 "      \"sizes\": \"any\",\n"
@@ -6640,6 +6674,208 @@ static void handle_pldmgr_elf(int client_fd) {
 }
 
 /* -------------------------------------------------------------------------
+ * PS5 Media-Tab Home Shortcut (deeplinkUri, FW 12.40 Safe)
+ * ------------------------------------------------------------------------- */
+
+static pthread_mutex_t g_media_tile_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_appinst_inited = 0;
+
+typedef int (*appinst_install_dir_fn)(const char *, const char *, void *);
+
+static int ensure_appinst_init_locked(void) {
+    if (g_appinst_inited) return 0;
+    int rc = sceAppInstUtilInitialize();
+    if (rc == 0) {
+        g_appinst_inited = 1;
+    }
+    return rc;
+}
+
+static int file_matches_bytes(const char *path, const uint8_t *data, size_t len) {
+    struct stat st;
+    if (stat(path, &st) != 0 || (uint64_t)st.st_size != (uint64_t)len) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    uint8_t *buf = (uint8_t *)malloc(len ? len : 1);
+    if (!buf) {
+        close(fd);
+        return 0;
+    }
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    int eq = (got == len && memcmp(buf, data, len) == 0);
+    free(buf);
+    return eq;
+}
+
+static int write_file_if_changed(const char *path, const uint8_t *data, size_t len) {
+    if (file_matches_bytes(path, data, len)) return 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -errno;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        off += (size_t)n;
+    }
+    fsync(fd);
+    close(fd);
+    chmod(path, 0644);
+    return 0;
+}
+
+static int register_media_tile_locked(const char **method_out) {
+    appinst_install_dir_fn fn_install_dir = NULL;
+    uint32_t handle = 0;
+    if (kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle) == 0 && handle != 0) {
+        intptr_t sym = kernel_dynlib_resolve(-1, handle, "Wudg3Xe3heE");
+        if (sym != 0 && sym != (intptr_t)-1) {
+            fn_install_dir = (appinst_install_dir_fn)sym;
+        }
+    }
+    if (fn_install_dir) {
+        if (method_out) *method_out = "title_dir";
+        return fn_install_dir(MEDIA_TILE_TITLE_ID, "/user/app/", NULL);
+    }
+    if (method_out) *method_out = "install_all";
+    return sceAppInstUtilAppInstallAll(NULL);
+}
+
+static void handle_api_media_tile_status(int client_fd) {
+    int installed = 0;
+    pthread_mutex_lock(&g_media_tile_mu);
+    struct stat st;
+    int param_ok = (stat(MEDIA_TILE_PARAM_PATH, &st) == 0);
+    int exists = 0;
+    if (ensure_appinst_init_locked() == 0) {
+        if (sceAppInstUtilAppExists(MEDIA_TILE_TITLE_ID, &exists) != 0) {
+            exists = 0;
+        }
+    }
+    installed = (param_ok && exists != 0) ? 1 : 0;
+    pthread_mutex_unlock(&g_media_tile_mu);
+
+    char resp[256];
+    int n = snprintf(resp, sizeof(resp),
+                     "{\"supported\":true,\"installed\":%s,\"title_id\":\"%s\",\"url\":\"%s\"}",
+                     installed ? "true" : "false", MEDIA_TILE_TITLE_ID, MEDIA_TILE_URL);
+    http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
+                       resp, (n > 0) ? (size_t)n : 0);
+}
+
+static void handle_api_media_tile_install(int client_fd) {
+    pthread_mutex_lock(&g_media_tile_mu);
+
+    if (mkdir(MEDIA_TILE_APP_DIR, 0755) != 0 && errno != EEXIST) {
+        int e = errno;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        ps5_notify_always("GTA VI Rewind: Media tile mkdir failed (errno %d)", e);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Failed creating %s (errno %d)", MEDIA_TILE_APP_DIR, e);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, msg);
+        return;
+    }
+    if (mkdir(MEDIA_TILE_SYS_DIR, 0755) != 0 && errno != EEXIST) {
+        int e = errno;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        ps5_notify_always("GTA VI Rewind: Media tile mkdir failed (errno %d)", e);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Failed creating %s (errno %d)", MEDIA_TILE_SYS_DIR, e);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, msg);
+        return;
+    }
+
+    int w1 = write_file_if_changed(MEDIA_TILE_PARAM_PATH,
+                                   (const uint8_t *)MEDIA_TILE_PARAM_JSON,
+                                   sizeof(MEDIA_TILE_PARAM_JSON) - 1);
+    if (w1 != 0) {
+        pthread_mutex_unlock(&g_media_tile_mu);
+        ps5_notify_always("GTA VI Rewind: Media tile param.json write failed (errno %d)", -w1);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Failed writing param.json (errno %d)", -w1);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, msg);
+        return;
+    }
+
+    int w2 = write_file_if_changed(MEDIA_TILE_ICON_PATH, TILE_ICON_PNG, sizeof(TILE_ICON_PNG));
+    if (w2 != 0) {
+        pthread_mutex_unlock(&g_media_tile_mu);
+        ps5_notify_always("GTA VI Rewind: Media tile icon0.png write failed (errno %d)", -w2);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Failed writing icon0.png (errno %d)", -w2);
+        http_send_json_msg(client_fd, 500, "Internal Server Error", 0, msg);
+        return;
+    }
+
+    int init_rc = ensure_appinst_init_locked();
+    if (init_rc != 0) {
+        pthread_mutex_unlock(&g_media_tile_mu);
+        ps5_notify_always("GTA VI Rewind: AppInstUtil init failed (0x%08X)", (unsigned int)init_rc);
+        char resp[256];
+        int n = snprintf(resp, sizeof(resp),
+                         "{\"ok\":false,\"installed\":false,\"code\":%d,\"error\":\"sceAppInstUtilInitialize failed (0x%08X)\"}",
+                         init_rc, (unsigned int)init_rc);
+        http_send_response(client_fd, 500, "Internal Server Error", "application/json; charset=utf-8",
+                           resp, (n > 0) ? (size_t)n : 0);
+        return;
+    }
+
+    const char *method = "install_all";
+    int rc = register_media_tile_locked(&method);
+    pthread_mutex_unlock(&g_media_tile_mu);
+
+    if (rc == 0 || rc == APPINST_ERR_ALREADY_INSTALLED) {
+        ps5_notify_always("GTA VI Rewind: Added to PS5 Media tab");
+        char resp[256];
+        int n = snprintf(resp, sizeof(resp),
+                         "{\"ok\":true,\"installed\":true,\"method\":\"%s\",\"code\":0}",
+                         method);
+        http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
+                           resp, (n > 0) ? (size_t)n : 0);
+        return;
+    }
+
+    ps5_notify_always("GTA VI Rewind: Media tile install failed (0x%08X)", (unsigned int)rc);
+    char resp[256];
+    int n = snprintf(resp, sizeof(resp),
+                     "{\"ok\":false,\"installed\":false,\"method\":\"%s\",\"code\":%d,\"error\":\"Media tile install failed (0x%08X)\"}",
+                     method, rc, (unsigned int)rc);
+    http_send_response(client_fd, 500, "Internal Server Error", "application/json; charset=utf-8",
+                       resp, (n > 0) ? (size_t)n : 0);
+}
+
+static void handle_api_media_tile_remove(int client_fd) {
+    pthread_mutex_lock(&g_media_tile_mu);
+    if (ensure_appinst_init_locked() == 0) {
+        (void)sceAppInstUtilAppUnInstall(MEDIA_TILE_TITLE_ID);
+    }
+    unlink(MEDIA_TILE_PARAM_PATH);
+    unlink(MEDIA_TILE_ICON_PATH);
+    rmdir(MEDIA_TILE_SYS_DIR);
+    rmdir(MEDIA_TILE_APP_DIR);
+    pthread_mutex_unlock(&g_media_tile_mu);
+
+    ps5_notify_always("GTA VI Rewind: Removed from PS5 Media tab");
+    const char *resp = "{\"ok\":true,\"installed\":false}";
+    http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
+                       resp, strlen(resp));
+}
+
+/* -------------------------------------------------------------------------
  * Per-Connection Detached HTTP Client Thread
  * ------------------------------------------------------------------------- */
 
@@ -6755,6 +6991,9 @@ static void *client_thread_fn(void *arg) {
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/icon.svg") == 0) {
         http_send_response(client_fd, 200, "OK", "image/svg+xml; charset=utf-8",
                            PWA_ICON_SVG, sizeof(PWA_ICON_SVG) - 1);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/icon.png") == 0) {
+        http_send_response(client_fd, 200, "OK", "image/png",
+                           (const char *)TILE_ICON_PNG, sizeof(TILE_ICON_PNG));
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/pldmgr/payloads.json") == 0) {
         handle_pldmgr_payloads_json(client_fd, host_hdr);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/pldmgr/icons.json") == 0) {
@@ -6772,6 +7011,12 @@ static void *client_thread_fn(void *arg) {
         handle_api_ram_dump(client_fd, query);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/ram-dmap-test") == 0) {
         handle_api_ram_dmap_test(client_fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/media-tile/status") == 0) {
+        handle_api_media_tile_status(client_fd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/media-tile/install") == 0) {
+        handle_api_media_tile_install(client_fd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/media-tile/remove") == 0) {
+        handle_api_media_tile_remove(client_fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/test-toast") == 0) {
         handle_api_test_toast(client_fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/ram-inject") == 0) {

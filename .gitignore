@@ -2,3 +2,5 @@
 *.d
 *.dat
 sdimg_*
+icon0.png
+src/tile_icon_png.h

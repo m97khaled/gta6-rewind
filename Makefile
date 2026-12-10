@@ -10,21 +10,31 @@ else
     $(error PS5_PAYLOAD_SDK is undefined)
 endif
 
+HOST_CC ?= clang
+
 ELF     := gta6-rewind.elf
-VERSION := 3.3.2
+VERSION := 3.4.1
 
 CFLAGS  := -Wall -Wextra -Werror -Wno-overlength-strings -O2 -g
 LDFLAGS :=
-LDLIBS  := -lpthread
+LDLIBS  := -lpthread -lSceAppInstUtil
 
 SRCS := src/main.c
-HDRS := src/webui.h
+HDRS := src/webui.h src/tile_icon_png.h
 
-RELEASE_NOTES := \#\# v3.3.2\n- Consolidated Payload Manager metadata (payloads.json, icons.json, icon.svg, README.md) into repo root.\n- Fixed Autosaves search with exact \#number matching, multi-term AND queries, and clean date/time tokens.\n- Added explicit 128x128 SVG dimensions for crisp Payload Manager icon rendering.\n- Includes streaming ZIP export/import, readable timestamped filenames, and pause/resume PS5 alerts.
+RELEASE_NOTES := \#\# v3.4.1\n- Added one-tap PS5 Media-tab Home Shortcut installer (GTAR00001, deeplinkUri to http://127.0.0.1:18460/) under Settings -> PS5 Home Screen, keeping GTA VI suspended in RAM for Live Rewind.\n- Uses safe FW 12.40 runtime NID resolution (Wudg3Xe3heE) with sceAppInstUtilAppInstallAll fallback and lazy AppInstUtil initialization (zero /system_ex remounts, zero raw app.db SQL).\n- Includes PS5 TV & DualSense UI mode, 512x512 PNG tile icon, streaming ZIP export/import, and non-stopping ptwalk_dmap Live Rewind.
 
 .PHONY: all clean deploy pldmgr-repo
 
-all: $(ELF) pldmgr-repo
+all: $(ELF) icon0.png pldmgr-repo
+
+src/tile_icon_png.h: tools/gen_icon_png.c icon.svg
+	$(HOST_CC) -O2 -Wall -Wextra -Werror tools/gen_icon_png.c -lm -ldl -o /tmp/gen_icon_png && \
+	/tmp/gen_icon_png icon0.png src/tile_icon_png.h && \
+	rm -f /tmp/gen_icon_png
+
+icon0.png: src/tile_icon_png.h
+	@test -f icon0.png
 
 $(ELF): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
@@ -38,7 +48,7 @@ pldmgr-repo: $(ELF) icon.svg
 	echo "Generated root payloads.json & icons.json (sha256=$$SHA)"
 
 clean:
-	rm -f $(ELF) icons.json payloads.json
+	rm -f $(ELF) icon0.png src/tile_icon_png.h icons.json payloads.json
 
 deploy: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)

@@ -7,16 +7,16 @@
       "name": "GTA VI Rewind",
       "filename": "gta6-rewind.elf",
       "url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/gta6-rewind.elf",
-      "version": "3.3.2",
+      "version": "3.4.1",
       "category": "Game Mods",
       "description": "Live mid-session RAM & manual save rewind tool for GTA VI (PPSA38500).",
       "author": "m97khaled",
       "icon_key": "gta6-rewind",
       "source": "https://github.com/m97khaled/gta6-rewind",
       "details_url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/README.md",
-      "release_notes": "## v3.3.2\n- Consolidated Payload Manager metadata (payloads.json, icons.json, icon.svg, README.md) into repo root.\n- Fixed Autosaves search with exact #number matching, multi-term AND queries, and clean date/time tokens.\n- Added explicit 128x128 SVG dimensions for crisp Payload Manager icon rendering.\n- Includes streaming ZIP export/import, readable timestamped filenames, and pause/resume PS5 alerts.",
-      "sha256": "28335f9796ae59042ee5582c4b3cefe99c444746368b6e4a385f4713c63d224f",
-      "size": 558192
+      "release_notes": "## v3.4.1\n- Added one-tap PS5 Media-tab Home Shortcut installer (GTAR00001, deeplinkUri to http://127.0.0.1:18460/) under Settings -> PS5 Home Screen, keeping GTA VI suspended in RAM for Live Rewind.\n- Uses safe FW 12.40 runtime NID resolution (Wudg3Xe3heE) with sceAppInstUtilAppInstallAll fallback and lazy AppInstUtil initialization (zero /system_ex remounts, zero raw app.db SQL).\n- Includes PS5 TV & DualSense UI mode, 512x512 PNG tile icon, streaming ZIP export/import, and non-stopping ptwalk_dmap Live Rewind.",
+      "sha256": "acd49ead877ef5c93005ac5efd33d12a51ae8eae69ff81dca07271c5f7a68cc4",
+      "size": 646240
     }
   ]
 }
