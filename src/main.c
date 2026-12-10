@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -39,7 +40,7 @@
  * Configuration & Constants
  * ------------------------------------------------------------------------- */
 
-#define APP_VERSION           "3.4.1"
+#define APP_VERSION           "3.4.2"
 #define PLDMGR_FALLBACK_HOST  "192.168.1.111:18460"
 #define ZIP_IO_BUF_SIZE       (64U * 1024U)
 #define ZIP32_MAX_ARCHIVE_BYTES 0xF0000000ULL
@@ -148,12 +149,7 @@ _Static_assert(sizeof(notify_request_t) == 3120, "notify_request_t must be 3120 
 int sceKernelSendNotificationRequest(int device, notify_request_t *req, size_t size, int blocking);
 int sceKernelGetAppInfo(pid_t pid, void *info);
 
-/* libSceAppInstUtil (FW 12.40 safe: TitleDir resolved lazily via kernel_dynlib_resolve) */
-int sceAppInstUtilInitialize(void);
-int sceAppInstUtilAppInstallAll(void *arg);
-int sceAppInstUtilAppUnInstall(const char *title_id);
-int sceAppInstUtilAppExists(const char *title_id, int *exists);
-
+/* PS5 Media-Tab Home Shortcut constants (libSceAppInstUtil loaded lazily via dlopen) */
 #define MEDIA_TILE_TITLE_ID   "GTAR00001"
 #define MEDIA_TILE_APP_DIR    "/user/app/GTAR00001"
 #define MEDIA_TILE_SYS_DIR    "/user/app/GTAR00001/sce_sys"
@@ -5368,6 +5364,8 @@ static void handle_api_usb_export_pinned(int client_fd) {
     sb_free(&resp);
 }
 
+static void remove_own_pid_file(void);
+
 static void handle_api_shutdown(int client_fd, const char *query, const char *body) {
     char silent_str[16] = {0};
     int silent = 0;
@@ -5376,10 +5374,14 @@ static void handle_api_shutdown(int client_fd, const char *query, const char *bo
     }
     http_send_json_msg(client_fd, 200, "OK", 1, "GTA VI Rewind background service stopping");
     shutdown(client_fd, SHUT_WR);
+    close(client_fd);
     if (!silent) {
         send_ps5_toast_raw("GTA VI Rewind stopped", NULL);
     }
     request_daemon_shutdown();
+    remove_own_pid_file();
+    usleep(150000);
+    _exit(0);
 }
 
 static void handle_api_ram_probe(int client_fd) {
@@ -6674,21 +6676,92 @@ static void handle_pldmgr_elf(int client_fd) {
 }
 
 /* -------------------------------------------------------------------------
- * PS5 Media-Tab Home Shortcut (deeplinkUri, FW 12.40 Safe)
+ * PS5 Media-Tab Home Shortcut (deeplinkUri, Lazy dlopen — Zero Startup Link)
  * ------------------------------------------------------------------------- */
 
-static pthread_mutex_t g_media_tile_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_appinst_inited = 0;
+typedef int (*fn_appinst_init_t)(void);
+typedef int (*fn_appinst_install_all_t)(void *arg);
+typedef int (*fn_appinst_uninstall_t)(const char *title_id);
+typedef int (*fn_appinst_exists_t)(const char *title_id, int *exists);
+typedef int (*fn_appinst_install_dir_t)(const char *title_id, const char *dir, void *arg);
 
-typedef int (*appinst_install_dir_fn)(const char *, const char *, void *);
+static pthread_mutex_t          g_media_tile_mu = PTHREAD_MUTEX_INITIALIZER;
+static void                    *g_usersvc_dl = NULL;
+static void                    *g_appinst_dl = NULL;
+static int                      g_appinst_inited = 0;
+static fn_appinst_init_t        g_fn_appinst_init = NULL;
+static fn_appinst_install_all_t g_fn_appinst_install_all = NULL;
+static fn_appinst_uninstall_t   g_fn_appinst_uninstall = NULL;
+static fn_appinst_exists_t      g_fn_appinst_exists = NULL;
+static fn_appinst_install_dir_t g_fn_appinst_install_dir = NULL;
+static char                     g_appinst_err[256] = {0};
 
-static int ensure_appinst_init_locked(void) {
-    if (g_appinst_inited) return 0;
-    int rc = sceAppInstUtilInitialize();
-    if (rc == 0) {
+static void set_appinst_err(const char *prefix, const char *dl_msg) {
+    if (dl_msg && dl_msg[0]) {
+        snprintf(g_appinst_err, sizeof(g_appinst_err), "%s: %s", prefix, dl_msg);
+    } else {
+        snprintf(g_appinst_err, sizeof(g_appinst_err), "%s", prefix);
+    }
+}
+
+static int ensure_appinst_loaded_locked(void) {
+    if (g_appinst_inited && g_appinst_dl) return 0;
+    g_appinst_err[0] = '\0';
+
+    if (!g_appinst_dl) {
+        if (!g_usersvc_dl) {
+            g_usersvc_dl = dlopen("/system/common/lib/libSceUserService.sprx", RTLD_NOW);
+            (void)dlerror(); /* clear any non-fatal error */
+        }
+        g_appinst_dl = dlopen("/system/common/lib/libSceAppInstUtil.sprx", RTLD_NOW);
+        if (!g_appinst_dl) {
+            const char *e1 = dlerror();
+            g_appinst_dl = dlopen("libSceAppInstUtil.sprx", RTLD_NOW);
+            if (!g_appinst_dl) {
+                const char *e2 = dlerror();
+                set_appinst_err("dlopen(libSceAppInstUtil.sprx) failed", (e2 && e2[0]) ? e2 : e1);
+                return -1;
+            }
+        }
+        (void)dlerror();
+        g_fn_appinst_init        = (fn_appinst_init_t)dlsym(g_appinst_dl, "sceAppInstUtilInitialize");
+        g_fn_appinst_install_all = (fn_appinst_install_all_t)dlsym(g_appinst_dl, "sceAppInstUtilAppInstallAll");
+        g_fn_appinst_uninstall   = (fn_appinst_uninstall_t)dlsym(g_appinst_dl, "sceAppInstUtilAppUnInstall");
+        g_fn_appinst_exists      = (fn_appinst_exists_t)dlsym(g_appinst_dl, "sceAppInstUtilAppExists");
+
+        g_fn_appinst_install_dir = NULL;
+        uint32_t handle = 0;
+        if (kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle) == 0 && handle != 0) {
+            intptr_t sym = kernel_dynlib_resolve(-1, handle, "Wudg3Xe3heE");
+            if (sym != 0 && sym != (intptr_t)-1) {
+                g_fn_appinst_install_dir = (fn_appinst_install_dir_t)sym;
+            }
+        }
+        if (!g_fn_appinst_install_dir) {
+            g_fn_appinst_install_dir = (fn_appinst_install_dir_t)dlsym(g_appinst_dl, "sceAppInstUtilAppInstallTitleDir");
+        }
+        (void)dlerror();
+    }
+
+    if (!g_fn_appinst_init) {
+        set_appinst_err("dlsym(sceAppInstUtilInitialize) failed", dlerror());
+        return -1;
+    }
+    if (!g_fn_appinst_install_dir && !g_fn_appinst_install_all) {
+        set_appinst_err("dlsym(sceAppInstUtilAppInstallAll) failed", dlerror());
+        return -1;
+    }
+
+    if (!g_appinst_inited) {
+        int rc = g_fn_appinst_init();
+        if (rc != 0) {
+            snprintf(g_appinst_err, sizeof(g_appinst_err),
+                     "sceAppInstUtilInitialize failed (0x%08X)", (unsigned int)rc);
+            return rc;
+        }
         g_appinst_inited = 1;
     }
-    return rc;
+    return 0;
 }
 
 static int file_matches_bytes(const char *path, const uint8_t *data, size_t len) {
@@ -6738,40 +6811,47 @@ static int write_file_if_changed(const char *path, const uint8_t *data, size_t l
     return 0;
 }
 
-static int register_media_tile_locked(const char **method_out) {
-    appinst_install_dir_fn fn_install_dir = NULL;
-    uint32_t handle = 0;
-    if (kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle) == 0 && handle != 0) {
-        intptr_t sym = kernel_dynlib_resolve(-1, handle, "Wudg3Xe3heE");
-        if (sym != 0 && sym != (intptr_t)-1) {
-            fn_install_dir = (appinst_install_dir_fn)sym;
-        }
-    }
-    if (fn_install_dir) {
-        if (method_out) *method_out = "title_dir";
-        return fn_install_dir(MEDIA_TILE_TITLE_ID, "/user/app/", NULL);
-    }
-    if (method_out) *method_out = "install_all";
-    return sceAppInstUtilAppInstallAll(NULL);
+static void send_media_tile_unsupported(int client_fd, int http_status, const char *status_text,
+                                        const char *err_msg) {
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_appendf(&sb, "{\"ok\":false,\"supported\":false,\"installed\":false,\"title_id\":\"%s\",\"url\":\"%s\",\"error\":",
+               MEDIA_TILE_TITLE_ID, MEDIA_TILE_URL);
+    sb_append_json_str(&sb, (err_msg && err_msg[0]) ? err_msg : "libSceAppInstUtil unavailable");
+    sb_appendf(&sb, "}");
+    http_send_response(client_fd, http_status, status_text, "application/json; charset=utf-8",
+                       sb.data ? sb.data : "{}", sb.len);
+    sb_free(&sb);
 }
 
 static void handle_api_media_tile_status(int client_fd) {
     int installed = 0;
+    int load_rc = 0;
+    char err_copy[256] = {0};
+
     pthread_mutex_lock(&g_media_tile_mu);
     struct stat st;
     int param_ok = (stat(MEDIA_TILE_PARAM_PATH, &st) == 0);
-    int exists = 0;
-    if (ensure_appinst_init_locked() == 0) {
-        if (sceAppInstUtilAppExists(MEDIA_TILE_TITLE_ID, &exists) != 0) {
-            exists = 0;
-        }
+    load_rc = ensure_appinst_loaded_locked();
+    if (load_rc != 0) {
+        snprintf(err_copy, sizeof(err_copy), "%s", g_appinst_err);
+    } else if (g_fn_appinst_exists) {
+        int exists = 0;
+        if (g_fn_appinst_exists(MEDIA_TILE_TITLE_ID, &exists) != 0) exists = 0;
+        installed = (param_ok && exists != 0) ? 1 : 0;
+    } else {
+        installed = param_ok ? 1 : 0;
     }
-    installed = (param_ok && exists != 0) ? 1 : 0;
     pthread_mutex_unlock(&g_media_tile_mu);
+
+    if (load_rc != 0) {
+        send_media_tile_unsupported(client_fd, 200, "OK", err_copy);
+        return;
+    }
 
     char resp[256];
     int n = snprintf(resp, sizeof(resp),
-                     "{\"supported\":true,\"installed\":%s,\"title_id\":\"%s\",\"url\":\"%s\"}",
+                     "{\"ok\":true,\"supported\":true,\"installed\":%s,\"title_id\":\"%s\",\"url\":\"%s\"}",
                      installed ? "true" : "false", MEDIA_TILE_TITLE_ID, MEDIA_TILE_URL);
     http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
                        resp, (n > 0) ? (size_t)n : 0);
@@ -6779,6 +6859,16 @@ static void handle_api_media_tile_status(int client_fd) {
 
 static void handle_api_media_tile_install(int client_fd) {
     pthread_mutex_lock(&g_media_tile_mu);
+
+    int load_rc = ensure_appinst_loaded_locked();
+    if (load_rc != 0) {
+        char err_copy[256];
+        snprintf(err_copy, sizeof(err_copy), "%s", g_appinst_err);
+        pthread_mutex_unlock(&g_media_tile_mu);
+        ps5_notify_always("GTA VI Rewind: Media tile unavailable");
+        send_media_tile_unsupported(client_fd, 500, "Internal Server Error", err_copy);
+        return;
+    }
 
     if (mkdir(MEDIA_TILE_APP_DIR, 0755) != 0 && errno != EEXIST) {
         int e = errno;
@@ -6821,21 +6911,19 @@ static void handle_api_media_tile_install(int client_fd) {
         return;
     }
 
-    int init_rc = ensure_appinst_init_locked();
-    if (init_rc != 0) {
-        pthread_mutex_unlock(&g_media_tile_mu);
-        ps5_notify_always("GTA VI Rewind: AppInstUtil init failed (0x%08X)", (unsigned int)init_rc);
-        char resp[256];
-        int n = snprintf(resp, sizeof(resp),
-                         "{\"ok\":false,\"installed\":false,\"code\":%d,\"error\":\"sceAppInstUtilInitialize failed (0x%08X)\"}",
-                         init_rc, (unsigned int)init_rc);
-        http_send_response(client_fd, 500, "Internal Server Error", "application/json; charset=utf-8",
-                           resp, (n > 0) ? (size_t)n : 0);
-        return;
-    }
-
     const char *method = "install_all";
-    int rc = register_media_tile_locked(&method);
+    int rc = -1;
+    if (g_fn_appinst_install_dir) {
+        method = "title_dir";
+        rc = g_fn_appinst_install_dir(MEDIA_TILE_TITLE_ID, "/user/app/", NULL);
+        if (rc != 0 && rc != APPINST_ERR_ALREADY_INSTALLED && g_fn_appinst_install_all) {
+            method = "install_all";
+            rc = g_fn_appinst_install_all(NULL);
+        }
+    } else if (g_fn_appinst_install_all) {
+        method = "install_all";
+        rc = g_fn_appinst_install_all(NULL);
+    }
     pthread_mutex_unlock(&g_media_tile_mu);
 
     if (rc == 0 || rc == APPINST_ERR_ALREADY_INSTALLED) {
@@ -6860,8 +6948,8 @@ static void handle_api_media_tile_install(int client_fd) {
 
 static void handle_api_media_tile_remove(int client_fd) {
     pthread_mutex_lock(&g_media_tile_mu);
-    if (ensure_appinst_init_locked() == 0) {
-        (void)sceAppInstUtilAppUnInstall(MEDIA_TILE_TITLE_ID);
+    if (ensure_appinst_loaded_locked() == 0 && g_fn_appinst_uninstall) {
+        (void)g_fn_appinst_uninstall(MEDIA_TILE_TITLE_ID);
     }
     unlink(MEDIA_TILE_PARAM_PATH);
     unlink(MEDIA_TILE_ICON_PATH);
@@ -7049,7 +7137,8 @@ static void *client_thread_fn(void *arg) {
         handle_api_settings(client_fd, query, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/pause-toggle") == 0) {
         handle_api_pause_toggle(client_fd, query, body);
-    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/shutdown") == 0) {
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(target, "/api/shutdown") == 0 || strcmp(target, "/api/terminate") == 0)) {
         handle_api_shutdown(client_fd, query, body);
     } else {
         http_send_json_msg(client_fd, 404, "Not Found", 0, "Endpoint not found");
@@ -7166,6 +7255,9 @@ int main(void) {
 
         int reuse = 1;
         setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#ifdef SO_REUSEPORT
+        setsockopt(srv_fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
 
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));

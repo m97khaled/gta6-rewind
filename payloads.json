@@ -7,16 +7,16 @@
       "name": "GTA VI Rewind",
       "filename": "gta6-rewind.elf",
       "url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/gta6-rewind.elf",
-      "version": "3.4.1",
+      "version": "3.4.2",
       "category": "Game Mods",
       "description": "Live mid-session RAM & manual save rewind tool for GTA VI (PPSA38500).",
       "author": "m97khaled",
       "icon_key": "gta6-rewind",
       "source": "https://github.com/m97khaled/gta6-rewind",
       "details_url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/README.md",
-      "release_notes": "## v3.4.1\n- Added one-tap PS5 Media-tab Home Shortcut installer (GTAR00001, deeplinkUri to http://127.0.0.1:18460/) under Settings -> PS5 Home Screen, keeping GTA VI suspended in RAM for Live Rewind.\n- Uses safe FW 12.40 runtime NID resolution (Wudg3Xe3heE) with sceAppInstUtilAppInstallAll fallback and lazy AppInstUtil initialization (zero /system_ex remounts, zero raw app.db SQL).\n- Includes PS5 TV & DualSense UI mode, 512x512 PNG tile icon, streaming ZIP export/import, and non-stopping ptwalk_dmap Live Rewind.",
-      "sha256": "acd49ead877ef5c93005ac5efd33d12a51ae8eae69ff81dca07271c5f7a68cc4",
-      "size": 646240
+      "release_notes": "## v3.4.2\n- Fixed FW 12.40 startup abort by removing static -lSceAppInstUtil link and loading libSceAppInstUtil.sprx lazily via dlopen/dlsym on first PS5 Home Screen tile request.\n- Fixed Terminate GTA 6 Rewind (POST /api/terminate and /api/shutdown) to close port 18460 and exit immediately via _exit(0) with SO_REUSEADDR/SO_REUSEPORT.\n- Includes PS5 Media-tab shortcut (GTAR00001), PS5 TV & DualSense UI mode, streaming ZIP export/import, and non-stopping ptwalk_dmap Live Rewind.",
+      "sha256": "724490e6472ea015fd08a4f2e98e30c47575b227151991fa6f2b7af8943b6590",
+      "size": 649296
     }
   ]
 }
