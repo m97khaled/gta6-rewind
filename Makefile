@@ -13,7 +13,7 @@ endif
 HOST_CC ?= clang
 
 ELF     := gta6-rewind.elf
-VERSION := 3.4.2
+VERSION := 3.4.3
 
 CFLAGS  := -Wall -Wextra -Werror -Wno-overlength-strings -O2 -g
 LDFLAGS :=
@@ -22,7 +22,7 @@ LDLIBS  := -lpthread
 SRCS := src/main.c
 HDRS := src/webui.h src/tile_icon_png.h
 
-RELEASE_NOTES := \#\# v3.4.2\n- Fixed FW 12.40 startup abort by removing static -lSceAppInstUtil link and loading libSceAppInstUtil.sprx lazily via dlopen/dlsym on first PS5 Home Screen tile request.\n- Fixed Terminate GTA 6 Rewind (POST /api/terminate and /api/shutdown) to close port 18460 and exit immediately via _exit(0) with SO_REUSEADDR/SO_REUSEPORT.\n- Includes PS5 Media-tab shortcut (GTAR00001), PS5 TV & DualSense UI mode, streaming ZIP export/import, and non-stopping ptwalk_dmap Live Rewind.
+RELEASE_NOTES := \#\# v3.4.3\n- Made GET /api/media-tile/status pure stat() (zero dlopen/AppInstUtil) so opening Settings never stalls the server.\n- Fixed FW 12.40 AppInstUtil init using temporary SYSTEM authid (0x4801000000000013), UserService init, global libSceIpmi preload, and a 12s isolated worker timeout with step/hex-code diagnostics.\n- Added 4s AbortController status timeout and Installing/Removing states in Settings -> PS5 Home Screen.
 
 .PHONY: all clean deploy pldmgr-repo
 

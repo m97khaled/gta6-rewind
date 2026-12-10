@@ -7,16 +7,16 @@
       "name": "GTA VI Rewind",
       "filename": "gta6-rewind.elf",
       "url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/gta6-rewind.elf",
-      "version": "3.4.2",
+      "version": "3.4.3",
       "category": "Game Mods",
       "description": "Live mid-session RAM & manual save rewind tool for GTA VI (PPSA38500).",
       "author": "m97khaled",
       "icon_key": "gta6-rewind",
       "source": "https://github.com/m97khaled/gta6-rewind",
       "details_url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/README.md",
-      "release_notes": "## v3.4.2\n- Fixed FW 12.40 startup abort by removing static -lSceAppInstUtil link and loading libSceAppInstUtil.sprx lazily via dlopen/dlsym on first PS5 Home Screen tile request.\n- Fixed Terminate GTA 6 Rewind (POST /api/terminate and /api/shutdown) to close port 18460 and exit immediately via _exit(0) with SO_REUSEADDR/SO_REUSEPORT.\n- Includes PS5 Media-tab shortcut (GTAR00001), PS5 TV & DualSense UI mode, streaming ZIP export/import, and non-stopping ptwalk_dmap Live Rewind.",
-      "sha256": "724490e6472ea015fd08a4f2e98e30c47575b227151991fa6f2b7af8943b6590",
-      "size": 649296
+      "release_notes": "## v3.4.3\n- Made GET /api/media-tile/status pure stat() (zero dlopen/AppInstUtil) so opening Settings never stalls the server.\n- Fixed FW 12.40 AppInstUtil init using temporary SYSTEM authid (0x4801000000000013), UserService init, global libSceIpmi preload, and a 12s isolated worker timeout with step/hex-code diagnostics.\n- Added 4s AbortController status timeout and Installing/Removing states in Settings -> PS5 Home Screen.",
+      "sha256": "eb68d007b82eacb915c222c7a1f1c0d91961f6afc1958933068704e0163e7e2b",
+      "size": 668840
     }
   ]
 }
