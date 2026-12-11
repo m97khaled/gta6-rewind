@@ -13,7 +13,7 @@ endif
 HOST_CC ?= clang
 
 ELF     := gta6-rewind.elf
-VERSION := 3.4.3
+VERSION := 3.4.4
 
 CFLAGS  := -Wall -Wextra -Werror -Wno-overlength-strings -O2 -g
 LDFLAGS :=
@@ -22,7 +22,7 @@ LDLIBS  := -lpthread
 SRCS := src/main.c
 HDRS := src/webui.h src/tile_icon_png.h
 
-RELEASE_NOTES := \#\# v3.4.3\n- Made GET /api/media-tile/status pure stat() (zero dlopen/AppInstUtil) so opening Settings never stalls the server.\n- Fixed FW 12.40 AppInstUtil init using temporary SYSTEM authid (0x4801000000000013), UserService init, global libSceIpmi preload, and a 12s isolated worker timeout with step/hex-code diagnostics.\n- Added 4s AbortController status timeout and Installing/Removing states in Settings -> PS5 Home Screen.
+RELEASE_NOTES := \#\# v3.4.4\n- Replaced dlopen/authid override with native sceKernelLoadStartModule + sceKernelDlsym + sceAppInstUtilTerminate() and exact last_step timeout diagnostics.\n- Added automatic one-shot startup Media-tab tile install (GTAR00001, skipped if param.json & icon0.png already match byte-for-byte) with an Auto-Install Media Tile on Startup toggle in Settings.\n- Zero static libSceAppInstUtil/Ipmi/UserService DT_NEEDED dependencies; GET /api/media-tile/status remains pure stat().
 
 .PHONY: all clean deploy pldmgr-repo
 
