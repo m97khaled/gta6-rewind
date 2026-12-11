@@ -13,16 +13,16 @@ endif
 HOST_CC ?= clang
 
 ELF     := gta6-rewind.elf
-VERSION := 3.4.5
+VERSION := 3.4.6
 
 CFLAGS  := -Wall -Wextra -Werror -Wno-overlength-strings -O2 -g
 LDFLAGS :=
-LDLIBS  := -lpthread
+LDLIBS  := -lpthread -Wl,--no-as-needed -lSceIpmi -lSceUserService -lSceSystemService -lSceAppInstUtil -lSceNet -Wl,--as-needed
 
 SRCS := src/main.c
 HDRS := src/webui.h src/tile_icon_png.h
 
-RELEASE_NOTES := \#\# v3.4.5\n- Removed all libSceAppInstUtil / Media-tile installer code to guarantee 100% startup and runtime stability on PS5 FW 12.40.\n- Keeps instant Terminate GTA 6 Rewind (_exit(0) + SO_REUSEADDR/SO_REUSEPORT), PS5 TV & DualSense UI mode (44px+ targets, neon focus rings, D-pad nav), 512x512 PNG /icon.png, Autosaves search fix, Pause/Resume alerts, streaming ZIP export/import, and verified ptwalk_dmap Live Rewind.
+RELEASE_NOTES := \#\# v3.4.6\n- Auto-installs the PS5 Media-tab shortcut (GTAR00001 -> http://127.0.0.1:18460/) cleanly on startup by linking libSceIpmi, libSceUserService, and libSceSystemService ahead of libSceAppInstUtil (-Wl,--no-as-needed) with runtime NID Wudg3Xe3heE resolution and sceAppInstUtilAppInstallAll fallback.\n- Added lightweight PS5 Media Tile status row (powered by /api/status) and Reinstall Media Tile button under Settings.\n- Removed SO_REUSEPORT so duplicate instances cannot stack on port 18460; kept instant _exit(0) terminate and TV/DualSense UI mode.
 
 .PHONY: all clean deploy pldmgr-repo
 

@@ -39,7 +39,7 @@
  * Configuration & Constants
  * ------------------------------------------------------------------------- */
 
-#define APP_VERSION           "3.4.5"
+#define APP_VERSION           "3.4.6"
 #define PLDMGR_FALLBACK_HOST  "192.168.1.111:18460"
 #define ZIP_IO_BUF_SIZE       (64U * 1024U)
 #define ZIP32_MAX_ARCHIVE_BYTES 0xF0000000ULL
@@ -147,6 +147,58 @@ _Static_assert(sizeof(notify_request_t) == 3120, "notify_request_t must be 3120 
 
 int sceKernelSendNotificationRequest(int device, notify_request_t *req, size_t size, int blocking);
 int sceKernelGetAppInfo(pid_t pid, void *info);
+
+/* libSceAppInstUtil (linked with -Wl,--no-as-needed -lSceIpmi -lSceUserService -lSceSystemService -lSceAppInstUtil) */
+int sceAppInstUtilInitialize(void);
+int sceAppInstUtilTerminate(void);
+int sceAppInstUtilAppExists(const char *title_id, int *exists);
+int sceAppInstUtilAppInstallAll(void *arg);
+int sceAppInstUtilAppUnInstall(const char *title_id);
+
+#define MEDIA_TILE_TITLE_ID           "GTAR00001"
+#define MEDIA_TILE_APP_DIR            "/user/app/GTAR00001"
+#define MEDIA_TILE_SYS_DIR            "/user/app/GTAR00001/sce_sys"
+#define MEDIA_TILE_PARAM_PATH         "/user/app/GTAR00001/sce_sys/param.json"
+#define MEDIA_TILE_ICON_PATH          "/user/app/GTAR00001/sce_sys/icon0.png"
+#define MEDIA_TILE_URL                "http://127.0.0.1:18460/"
+#define APPINST_ERR_ALREADY_INITED    ((int)0x80990001U)
+#define APPINST_ERR_ALREADY_INSTALLED ((int)0x80990002U)
+
+static const char MEDIA_TILE_PARAM_JSON[] =
+"{\n"
+"  \"titleId\": \"GTAR00001\",\n"
+"  \"applicationCategoryType\": 65536,\n"
+"  \"deeplinkUri\": \"http://127.0.0.1:18460/\",\n"
+"  \"localizedParameters\": {\n"
+"    \"defaultLanguage\": \"en-US\",\n"
+"    \"en-US\": {\n"
+"      \"titleName\": \"GTA VI Rewind\"\n"
+"    }\n"
+"  }\n"
+"}\n";
+
+typedef struct {
+    int  attempted;
+    int  installed;
+    int  exists;
+    int  init_rc;
+    int  install_rc;
+    char state[32];
+    char method[32];
+    char error[192];
+} media_tile_state_t;
+
+static pthread_mutex_t    g_media_tile_mu = PTHREAD_MUTEX_INITIALIZER;
+static media_tile_state_t g_media_tile = {
+    .attempted = 0,
+    .installed = 0,
+    .exists = 0,
+    .init_rc = 0,
+    .install_rc = 0,
+    .state = "pending",
+    .method = "none",
+    .error = ""
+};
 
 /* -------------------------------------------------------------------------
  * Custom Logo (128x128 Vice-City SVG), PWA Manifest & Payload Manager Repo
@@ -4112,6 +4164,24 @@ static void handle_api_status(int client_fd) {
     sb_append_json_str(&sb, g_ram_undo.from_title);
     sb_append_str(&sb, "}");
 
+    media_tile_state_t mt_snap;
+    pthread_mutex_lock(&g_media_tile_mu);
+    mt_snap = g_media_tile;
+    pthread_mutex_unlock(&g_media_tile_mu);
+    sb_appendf(&sb,
+               ",\"media_tile\":{\"attempted\":%s,\"installed\":%s,\"title_id\":\"%s\",\"url\":\"%s\""
+               ",\"init_rc\":%d,\"exists\":%d,\"install_rc\":%d,\"state\":",
+               mt_snap.attempted ? "true" : "false",
+               mt_snap.installed ? "true" : "false",
+               MEDIA_TILE_TITLE_ID, MEDIA_TILE_URL,
+               mt_snap.init_rc, mt_snap.exists, mt_snap.install_rc);
+    sb_append_json_str(&sb, mt_snap.state);
+    sb_append_str(&sb, ",\"method\":");
+    sb_append_json_str(&sb, mt_snap.method);
+    sb_append_str(&sb, ",\"error\":");
+    sb_append_json_str(&sb, mt_snap.error);
+    sb_append_str(&sb, "}");
+
     sb_append_str(&sb, ",\"snapshots\":[");
     for (size_t i = 0; i < g_snap_count; i++) {
         const snapshot_t *s = &g_snaps[i];
@@ -6672,6 +6742,218 @@ static void handle_pldmgr_elf(int client_fd) {
 }
 
 /* -------------------------------------------------------------------------
+ * PS5 Media-Tab Auto-Installer (GTAR00001 -> http://127.0.0.1:18460/)
+ * ------------------------------------------------------------------------- */
+
+static int file_matches_bytes(const char *path, const uint8_t *data, size_t len) {
+    struct stat st;
+    if (stat(path, &st) != 0 || (uint64_t)st.st_size != (uint64_t)len) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    uint8_t *buf = (uint8_t *)malloc(len ? len : 1);
+    if (!buf) {
+        close(fd);
+        return 0;
+    }
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    int eq = (got == len && memcmp(buf, data, len) == 0);
+    free(buf);
+    return eq;
+}
+
+static int write_file_if_changed(const char *path, const uint8_t *data, size_t len, int *changed_out) {
+    if (file_matches_bytes(path, data, len)) return 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -errno;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        off += (size_t)n;
+    }
+    fsync(fd);
+    close(fd);
+    chmod(path, 0644);
+    if (changed_out) *changed_out = 1;
+    return 0;
+}
+
+/*
+ * Returns:
+ *   1 = freshly registered / forced reinstall succeeded
+ *   0 = already installed and files unchanged (skipped re-registration)
+ *  -1 = error (details recorded in g_media_tile)
+ */
+static int install_media_tile(bool force) {
+    typedef int (*fn_appinst_install_dir_t)(const char *, const char *, void *);
+
+    pthread_mutex_lock(&g_media_tile_mu);
+    media_tile_state_t res;
+    memset(&res, 0, sizeof(res));
+    res.attempted = 1;
+    snprintf(res.state, sizeof(res.state), "failed");
+    snprintf(res.method, sizeof(res.method), "none");
+
+    int files_changed = 0;
+    if (mkdir(MEDIA_TILE_APP_DIR, 0755) != 0 && errno != EEXIST) {
+        res.install_rc = errno;
+        snprintf(res.error, sizeof(res.error), "mkdir(%s) failed (errno %d)", MEDIA_TILE_APP_DIR, errno);
+        g_media_tile = res;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        return -1;
+    }
+    if (mkdir(MEDIA_TILE_SYS_DIR, 0755) != 0 && errno != EEXIST) {
+        res.install_rc = errno;
+        snprintf(res.error, sizeof(res.error), "mkdir(%s) failed (errno %d)", MEDIA_TILE_SYS_DIR, errno);
+        g_media_tile = res;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        return -1;
+    }
+    int w1 = write_file_if_changed(MEDIA_TILE_PARAM_PATH,
+                                   (const uint8_t *)MEDIA_TILE_PARAM_JSON,
+                                   sizeof(MEDIA_TILE_PARAM_JSON) - 1,
+                                   &files_changed);
+    if (w1 != 0) {
+        res.install_rc = -w1;
+        snprintf(res.error, sizeof(res.error), "write param.json failed (errno %d)", -w1);
+        g_media_tile = res;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        return -1;
+    }
+    int w2 = write_file_if_changed(MEDIA_TILE_ICON_PATH,
+                                   TILE_ICON_PNG,
+                                   sizeof(TILE_ICON_PNG),
+                                   &files_changed);
+    if (w2 != 0) {
+        res.install_rc = -w2;
+        snprintf(res.error, sizeof(res.error), "write icon0.png failed (errno %d)", -w2);
+        g_media_tile = res;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        return -1;
+    }
+
+    int init_rc = sceAppInstUtilInitialize();
+    res.init_rc = init_rc;
+    if (init_rc != 0 && init_rc != APPINST_ERR_ALREADY_INITED) {
+        snprintf(res.error, sizeof(res.error),
+                 "sceAppInstUtilInitialize failed (0x%08X)", (unsigned int)init_rc);
+        g_media_tile = res;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        return -1;
+    }
+
+    int exists = 0;
+    (void)sceAppInstUtilAppExists(MEDIA_TILE_TITLE_ID, &exists);
+    res.exists = exists;
+
+    if (!force && exists != 0 && !files_changed) {
+        (void)sceAppInstUtilTerminate();
+        res.installed = 1;
+        res.install_rc = 0;
+        snprintf(res.state, sizeof(res.state), "already_installed");
+        snprintf(res.method, sizeof(res.method), "skip");
+        g_media_tile = res;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        return 0;
+    }
+
+    fn_appinst_install_dir_t fn_install_dir = NULL;
+    uint32_t handle = 0;
+    if (kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle) == 0 && handle != 0) {
+        intptr_t sym = kernel_dynlib_resolve(-1, handle, "Wudg3Xe3heE");
+        if (sym != 0 && sym != (intptr_t)-1) {
+            fn_install_dir = (fn_appinst_install_dir_t)sym;
+        }
+    }
+
+    int rc = -1;
+    if (fn_install_dir) {
+        snprintf(res.method, sizeof(res.method), "title_dir");
+        rc = fn_install_dir(MEDIA_TILE_TITLE_ID, "/user/app/", NULL);
+        if (rc != 0 && rc != APPINST_ERR_ALREADY_INSTALLED) {
+            snprintf(res.method, sizeof(res.method), "install_all");
+            rc = sceAppInstUtilAppInstallAll(NULL);
+        }
+    } else {
+        snprintf(res.method, sizeof(res.method), "install_all");
+        rc = sceAppInstUtilAppInstallAll(NULL);
+    }
+
+    (void)sceAppInstUtilTerminate();
+
+    res.install_rc = rc;
+    if (rc == 0 || rc == APPINST_ERR_ALREADY_INSTALLED) {
+        res.installed = 1;
+        res.install_rc = 0;
+        snprintf(res.state, sizeof(res.state), "installed");
+        g_media_tile = res;
+        pthread_mutex_unlock(&g_media_tile_mu);
+        return 1;
+    }
+
+    res.installed = (exists != 0) ? 1 : 0;
+    snprintf(res.state, sizeof(res.state), "failed");
+    snprintf(res.error, sizeof(res.error),
+             "Media tile install (%s) failed (0x%08X)", res.method, (unsigned int)rc);
+    g_media_tile = res;
+    pthread_mutex_unlock(&g_media_tile_mu);
+    return -1;
+}
+
+static void handle_api_media_tile_reinstall(int client_fd) {
+    int rc = install_media_tile(true);
+
+    media_tile_state_t mt;
+    pthread_mutex_lock(&g_media_tile_mu);
+    mt = g_media_tile;
+    pthread_mutex_unlock(&g_media_tile_mu);
+
+    int ok = (rc >= 0);
+    if (ok) {
+        ps5_notify_always("GTA VI Rewind: Added to PS5 Media tab");
+    } else {
+        ps5_notify_always("GTA VI Rewind: Media tile reinstall failed (0x%08X)",
+                          (unsigned int)(mt.install_rc ? mt.install_rc : mt.init_rc));
+    }
+
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_appendf(&sb,
+               "{\"ok\":%s,\"attempted\":%s,\"installed\":%s,\"title_id\":\"%s\",\"url\":\"%s\""
+               ",\"init_rc\":%d,\"exists\":%d,\"install_rc\":%d,\"state\":",
+               ok ? "true" : "false",
+               mt.attempted ? "true" : "false",
+               mt.installed ? "true" : "false",
+               MEDIA_TILE_TITLE_ID, MEDIA_TILE_URL,
+               mt.init_rc, mt.exists, mt.install_rc);
+    sb_append_json_str(&sb, mt.state);
+    sb_append_str(&sb, ",\"method\":");
+    sb_append_json_str(&sb, mt.method);
+    sb_append_str(&sb, ",\"error\":");
+    sb_append_json_str(&sb, mt.error);
+    sb_append_str(&sb, "}");
+    http_send_response(client_fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error",
+                       "application/json; charset=utf-8",
+                       sb.data ? sb.data : "{}", sb.len);
+    sb_free(&sb);
+}
+
+/* -------------------------------------------------------------------------
  * Per-Connection Detached HTTP Client Thread
  * ------------------------------------------------------------------------- */
 
@@ -6809,6 +7091,8 @@ static void *client_thread_fn(void *arg) {
         handle_api_ram_dump(client_fd, query);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/ram-dmap-test") == 0) {
         handle_api_ram_dmap_test(client_fd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/media-tile/reinstall") == 0) {
+        handle_api_media_tile_reinstall(client_fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/test-toast") == 0) {
         handle_api_test_toast(client_fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/ram-inject") == 0) {
@@ -6959,9 +7243,6 @@ int main(void) {
 
         int reuse = 1;
         setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-#ifdef SO_REUSEPORT
-        setsockopt(srv_fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
-#endif
 
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
@@ -7062,6 +7343,11 @@ int main(void) {
 
     ps5_notify_always("GTA VI Rewind v" APP_VERSION " active: http://%s:%d%s",
                       g_ps5_ip, HTTP_PORT, init_paused ? " (Auto-saves PAUSED)" : "");
+
+    /* 3b. Auto-install PS5 Media-tab shortcut (GTAR00001) once on startup */
+    if (install_media_tile(false) == 1) {
+        ps5_notify_always("GTA VI Rewind: Added to PS5 Media tab");
+    }
 
     /* 4. Accept loop spawning detached pthread per connection */
     pthread_attr_t cattr;
