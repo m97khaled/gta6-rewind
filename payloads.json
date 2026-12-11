@@ -7,16 +7,16 @@
       "name": "GTA VI Rewind",
       "filename": "gta6-rewind.elf",
       "url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/gta6-rewind.elf",
-      "version": "3.4.4",
+      "version": "3.4.5",
       "category": "Game Mods",
       "description": "Live mid-session RAM & manual save rewind tool for GTA VI (PPSA38500).",
       "author": "m97khaled",
       "icon_key": "gta6-rewind",
       "source": "https://github.com/m97khaled/gta6-rewind",
       "details_url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/README.md",
-      "release_notes": "## v3.4.4\n- Replaced dlopen/authid override with native sceKernelLoadStartModule + sceKernelDlsym + sceAppInstUtilTerminate() and exact last_step timeout diagnostics.\n- Added automatic one-shot startup Media-tab tile install (GTAR00001, skipped if param.json & icon0.png already match byte-for-byte) with an Auto-Install Media Tile on Startup toggle in Settings.\n- Zero static libSceAppInstUtil/Ipmi/UserService DT_NEEDED dependencies; GET /api/media-tile/status remains pure stat().",
-      "sha256": "31765a6f066b114341d156a8ce444c9c3440cafdc646bbcc2d94ff9d39464337",
-      "size": 672224
+      "release_notes": "## v3.4.5\n- Removed all libSceAppInstUtil / Media-tile installer code to guarantee 100% startup and runtime stability on PS5 FW 12.40.\n- Keeps instant Terminate GTA 6 Rewind (_exit(0) + SO_REUSEADDR/SO_REUSEPORT), PS5 TV & DualSense UI mode (44px+ targets, neon focus rings, D-pad nav), 512x512 PNG /icon.png, Autosaves search fix, Pause/Resume alerts, streaming ZIP export/import, and verified ptwalk_dmap Live Rewind.",
+      "sha256": "16652bc34ef7a975d48629e0ba28e5b90ed50b0d1708a9ba86e1cc9b981eb7c5",
+      "size": 641360
     }
   ]
 }

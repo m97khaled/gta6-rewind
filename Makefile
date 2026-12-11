@@ -13,7 +13,7 @@ endif
 HOST_CC ?= clang
 
 ELF     := gta6-rewind.elf
-VERSION := 3.4.4
+VERSION := 3.4.5
 
 CFLAGS  := -Wall -Wextra -Werror -Wno-overlength-strings -O2 -g
 LDFLAGS :=
@@ -22,7 +22,7 @@ LDLIBS  := -lpthread
 SRCS := src/main.c
 HDRS := src/webui.h src/tile_icon_png.h
 
-RELEASE_NOTES := \#\# v3.4.4\n- Replaced dlopen/authid override with native sceKernelLoadStartModule + sceKernelDlsym + sceAppInstUtilTerminate() and exact last_step timeout diagnostics.\n- Added automatic one-shot startup Media-tab tile install (GTAR00001, skipped if param.json & icon0.png already match byte-for-byte) with an Auto-Install Media Tile on Startup toggle in Settings.\n- Zero static libSceAppInstUtil/Ipmi/UserService DT_NEEDED dependencies; GET /api/media-tile/status remains pure stat().
+RELEASE_NOTES := \#\# v3.4.5\n- Removed all libSceAppInstUtil / Media-tile installer code to guarantee 100% startup and runtime stability on PS5 FW 12.40.\n- Keeps instant Terminate GTA 6 Rewind (_exit(0) + SO_REUSEADDR/SO_REUSEPORT), PS5 TV & DualSense UI mode (44px+ targets, neon focus rings, D-pad nav), 512x512 PNG /icon.png, Autosaves search fix, Pause/Resume alerts, streaming ZIP export/import, and verified ptwalk_dmap Live Rewind.
 
 .PHONY: all clean deploy pldmgr-repo
 

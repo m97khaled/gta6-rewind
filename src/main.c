@@ -31,7 +31,6 @@
 
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
-#include <ps5/nid.h>
 
 #include "webui.h"
 #include "tile_icon_png.h"
@@ -40,7 +39,7 @@
  * Configuration & Constants
  * ------------------------------------------------------------------------- */
 
-#define APP_VERSION           "3.4.4"
+#define APP_VERSION           "3.4.5"
 #define PLDMGR_FALLBACK_HOST  "192.168.1.111:18460"
 #define ZIP_IO_BUF_SIZE       (64U * 1024U)
 #define ZIP32_MAX_ARCHIVE_BYTES 0xF0000000ULL
@@ -148,33 +147,6 @@ _Static_assert(sizeof(notify_request_t) == 3120, "notify_request_t must be 3120 
 
 int sceKernelSendNotificationRequest(int device, notify_request_t *req, size_t size, int blocking);
 int sceKernelGetAppInfo(pid_t pid, void *info);
-int sceKernelLoadStartModule(const char *path, size_t args, const void *argp,
-                             uint32_t flags, const void *opts, int *res);
-int sceKernelDlsym(int handle, const char *symbol, void **addrp);
-
-/* PS5 Media-Tab Home Shortcut constants (loaded natively via sceKernelLoadStartModule) */
-#define MEDIA_TILE_TITLE_ID   "GTAR00001"
-#define MEDIA_TILE_APP_DIR    "/user/app/GTAR00001"
-#define MEDIA_TILE_SYS_DIR    "/user/app/GTAR00001/sce_sys"
-#define MEDIA_TILE_PARAM_PATH "/user/app/GTAR00001/sce_sys/param.json"
-#define MEDIA_TILE_ICON_PATH  "/user/app/GTAR00001/sce_sys/icon0.png"
-#define MEDIA_TILE_URL        "http://127.0.0.1:18460/"
-#define APPINST_ERR_ALREADY_INITED    ((int)0x80990001U)
-#define APPINST_ERR_ALREADY_INSTALLED ((int)0x80990002U)
-#define MEDIA_TILE_TIMEOUT_SEC        12
-
-static const char MEDIA_TILE_PARAM_JSON[] =
-"{\n"
-"  \"titleId\": \"GTAR00001\",\n"
-"  \"applicationCategoryType\": 65536,\n"
-"  \"deeplinkUri\": \"http://127.0.0.1:18460/\",\n"
-"  \"localizedParameters\": {\n"
-"    \"defaultLanguage\": \"en-US\",\n"
-"    \"en-US\": {\n"
-"      \"titleName\": \"GTA VI Rewind\"\n"
-"    }\n"
-"  }\n"
-"}\n";
 
 /* -------------------------------------------------------------------------
  * Custom Logo (128x128 Vice-City SVG), PWA Manifest & Payload Manager Repo
@@ -426,7 +398,6 @@ typedef struct {
     int auto_prune_limit_mb; /* 500, 750, 1000, 1500; default 750 */
     int stale_reminder_min;  /* 0 (Off), 5, 10, 15; default 0 */
     int auto_capture_paused; /* pause background LIVE RAM & DISK auto-saves: default 0 (false) */
-    int auto_install_media_tile; /* auto-install Media tab shortcut on startup: default 1 (true) */
 } settings_t;
 
 typedef struct {
@@ -575,8 +546,7 @@ static settings_t          g_settings = {
     .auto_prune_enabled = 0,
     .auto_prune_limit_mb = 750,
     .stale_reminder_min = 0,
-    .auto_capture_paused = 0,
-    .auto_install_media_tile = 1
+    .auto_capture_paused = 0
 };
 static watcher_state_t     g_watcher;
 static char                g_ps5_ip[64] = "127.0.0.1";
@@ -1592,7 +1562,7 @@ static int save_snapshots_locked(void) {
 }
 
 static int save_settings_locked(void) {
-    char buf[384];
+    char buf[320];
     int n = snprintf(buf, sizeof(buf),
                      "toasts=%d\n"
                      "cooldown=%d\n"
@@ -1600,16 +1570,14 @@ static int save_settings_locked(void) {
                      "auto_prune_enabled=%d\n"
                      "auto_prune_limit_mb=%d\n"
                      "stale_reminder_min=%d\n"
-                     "auto_capture_paused=%d\n"
-                     "auto_install_media_tile=%d\n",
+                     "auto_capture_paused=%d\n",
                      g_settings.toasts_enabled ? 1 : 0,
                      g_settings.cooldown_sec,
                      g_settings.ram_cooldown_sec,
                      g_settings.auto_prune_enabled ? 1 : 0,
                      g_settings.auto_prune_limit_mb,
                      g_settings.stale_reminder_min,
-                     g_settings.auto_capture_paused ? 1 : 0,
-                     g_settings.auto_install_media_tile ? 1 : 0);
+                     g_settings.auto_capture_paused ? 1 : 0);
     if (n < 0) return -EINVAL;
     return write_bytes_atomic(SETTINGS_FILE, buf, (size_t)n);
 }
@@ -1622,7 +1590,6 @@ static void load_settings_locked(void) {
     g_settings.auto_prune_limit_mb = 750;  /* default 750 MB */
     g_settings.stale_reminder_min = 0;     /* default Off */
     g_settings.auto_capture_paused = 0;    /* default active (not paused) */
-    g_settings.auto_install_media_tile = 1;/* default ON */
 
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f) {
@@ -1649,8 +1616,6 @@ static void load_settings_locked(void) {
             if (sm == 0 || sm == 5 || sm == 10 || sm == 15) g_settings.stale_reminder_min = sm;
         } else if (strncmp(line, "auto_capture_paused=", 20) == 0) {
             g_settings.auto_capture_paused = atoi(line + 20) ? 1 : 0;
-        } else if (strncmp(line, "auto_install_media_tile=", 24) == 0) {
-            g_settings.auto_install_media_tile = atoi(line + 24) ? 1 : 0;
         }
     }
     fclose(f);
@@ -4120,15 +4085,14 @@ static void handle_api_status(int client_fd) {
     sb_appendf(&sb,
                ",\"settings\":{\"toasts\":%s,\"cooldown\":%d,\"ram_cooldown\":%d"
                ",\"auto_prune_enabled\":%s,\"auto_prune_limit_mb\":%d,\"stale_reminder_min\":%d"
-               ",\"auto_capture_paused\":%s,\"auto_install_media_tile\":%s}",
+               ",\"auto_capture_paused\":%s}",
                g_settings.toasts_enabled ? "true" : "false",
                g_settings.cooldown_sec,
                g_settings.ram_cooldown_sec,
                g_settings.auto_prune_enabled ? "true" : "false",
                g_settings.auto_prune_limit_mb,
                g_settings.stale_reminder_min,
-               g_settings.auto_capture_paused ? "true" : "false",
-               g_settings.auto_install_media_tile ? "true" : "false");
+               g_settings.auto_capture_paused ? "true" : "false");
 
     sb_appendf(&sb, ",\"undo\":{\"available\":%s,\"timestamp\":%" PRId64 ",\"size\":%" PRIu64
                     ",\"hash\":\"%016" PRIx64 "\",\"target_slot\":",
@@ -5073,16 +5037,14 @@ static void handle_api_get_settings(int client_fd) {
     int n = snprintf(resp, sizeof(resp),
                      "{\"ok\":true,\"toasts\":%s,\"cooldown\":%d,\"ram_cooldown\":%d"
                      ",\"auto_prune_enabled\":%s,\"auto_prune_limit_mb\":%d"
-                     ",\"stale_reminder_min\":%d,\"auto_capture_paused\":%s"
-                     ",\"auto_install_media_tile\":%s}",
+                     ",\"stale_reminder_min\":%d,\"auto_capture_paused\":%s}",
                      g_settings.toasts_enabled ? "true" : "false",
                      g_settings.cooldown_sec,
                      g_settings.ram_cooldown_sec,
                      g_settings.auto_prune_enabled ? "true" : "false",
                      g_settings.auto_prune_limit_mb,
                      g_settings.stale_reminder_min,
-                     g_settings.auto_capture_paused ? "true" : "false",
-                     g_settings.auto_install_media_tile ? "true" : "false");
+                     g_settings.auto_capture_paused ? "true" : "false");
     pthread_mutex_unlock(&g_mutex);
     http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
                        resp, (n > 0) ? (size_t)n : 0);
@@ -5156,10 +5118,6 @@ static void handle_api_settings(int client_fd, const char *query, const char *bo
             pause_state_changed = 1;
             set_last_event_locked(new_paused_state ? "Auto-saves paused" : "Auto-saves resumed");
         }
-        changed = 1;
-    }
-    if (req_get_param(query, body, "auto_install_media_tile", val, sizeof(val))) {
-        g_settings.auto_install_media_tile = (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0) ? 1 : 0;
         changed = 1;
     }
     if (changed) {
@@ -6714,574 +6672,6 @@ static void handle_pldmgr_elf(int client_fd) {
 }
 
 /* -------------------------------------------------------------------------
- * PS5 Media-Tab Home Shortcut (Native sceKernelLoadStartModule + Auto-Install)
- * ------------------------------------------------------------------------- */
-
-typedef int (*fn_appinst_init_t)(void);
-typedef int (*fn_appinst_term_t)(void);
-typedef int (*fn_appinst_install_all_t)(void *arg);
-typedef int (*fn_appinst_uninstall_t)(const char *title_id);
-typedef int (*fn_appinst_install_dir_t)(const char *title_id, const char *dir, void *arg);
-
-static pthread_mutex_t g_media_tile_op_mu = PTHREAD_MUTEX_INITIALIZER;
-static int             g_media_tile_op_active = 0;
-
-typedef struct {
-    int  has_result;
-    int  ok;
-    int  code;
-    char source[16];     /* "startup", "manual", or "none" */
-    char step[48];
-    char last_step[48];
-    char method[32];
-    char error[256];
-} media_tile_diag_t;
-
-static media_tile_diag_t g_media_tile_diag;
-
-typedef struct {
-    pthread_mutex_t      mu;
-    pthread_cond_t       cv;
-    int                  refcount;
-    int                  is_remove;
-    int                  done;
-    int                  ok;
-    int                  installed;
-    int                  code;
-    const char *volatile last_step;
-    char                 step[48];
-    char                 method[32];
-    char                 error[256];
-} media_tile_job_t;
-
-static void media_tile_job_release(media_tile_job_t *job) {
-    int should_free = 0;
-    pthread_mutex_lock(&job->mu);
-    job->refcount--;
-    if (job->refcount <= 0) should_free = 1;
-    pthread_mutex_unlock(&job->mu);
-    if (should_free) {
-        pthread_cond_destroy(&job->cv);
-        pthread_mutex_destroy(&job->mu);
-        free(job);
-    }
-}
-
-static void record_media_tile_diag(const char *source, int ok, const char *step,
-                                   const char *last_step, const char *method,
-                                   int code, const char *error) {
-    pthread_mutex_lock(&g_media_tile_op_mu);
-    g_media_tile_diag.has_result = 1;
-    g_media_tile_diag.ok = ok ? 1 : 0;
-    g_media_tile_diag.code = code;
-    snprintf(g_media_tile_diag.source, sizeof(g_media_tile_diag.source), "%s", source ? source : "manual");
-    snprintf(g_media_tile_diag.step, sizeof(g_media_tile_diag.step), "%s", (step && step[0]) ? step : "unknown");
-    snprintf(g_media_tile_diag.last_step, sizeof(g_media_tile_diag.last_step), "%s",
-             (last_step && last_step[0]) ? last_step : g_media_tile_diag.step);
-    snprintf(g_media_tile_diag.method, sizeof(g_media_tile_diag.method), "%s", (method && method[0]) ? method : "none");
-    snprintf(g_media_tile_diag.error, sizeof(g_media_tile_diag.error), "%s", error ? error : "");
-    pthread_mutex_unlock(&g_media_tile_op_mu);
-}
-
-static int file_matches_bytes(const char *path, const uint8_t *data, size_t len) {
-    struct stat st;
-    if (stat(path, &st) != 0 || (uint64_t)st.st_size != (uint64_t)len) return 0;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-    uint8_t *buf = (uint8_t *)malloc(len ? len : 1);
-    if (!buf) {
-        close(fd);
-        return 0;
-    }
-    size_t got = 0;
-    while (got < len) {
-        ssize_t n = read(fd, buf + got, len - got);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        got += (size_t)n;
-    }
-    close(fd);
-    int eq = (got == len && memcmp(buf, data, len) == 0);
-    free(buf);
-    return eq;
-}
-
-static int write_file_if_changed(const char *path, const uint8_t *data, size_t len) {
-    if (file_matches_bytes(path, data, len)) return 0;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return -errno;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, data + off, len - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            int e = errno;
-            close(fd);
-            return -e;
-        }
-        off += (size_t)n;
-    }
-    fsync(fd);
-    close(fd);
-    chmod(path, 0644);
-    return 0;
-}
-
-static int media_tile_files_present(void) {
-    struct stat st1, st2;
-    return (stat(MEDIA_TILE_PARAM_PATH, &st1) == 0 &&
-            stat(MEDIA_TILE_ICON_PATH, &st2) == 0) ? 1 : 0;
-}
-
-static int media_tile_files_up_to_date(void) {
-    return (file_matches_bytes(MEDIA_TILE_PARAM_PATH,
-                               (const uint8_t *)MEDIA_TILE_PARAM_JSON,
-                               sizeof(MEDIA_TILE_PARAM_JSON) - 1) &&
-            file_matches_bytes(MEDIA_TILE_ICON_PATH,
-                               TILE_ICON_PNG,
-                               sizeof(TILE_ICON_PNG))) ? 1 : 0;
-}
-
-static void *resolve_appinst_sym(int mod_handle, pid_t resolve_pid, uint32_t khandle,
-                                 const char *sym_name) {
-    void *addr = NULL;
-    if (mod_handle > 0 && sceKernelDlsym(mod_handle, sym_name, &addr) == 0 && addr != NULL) {
-        return addr;
-    }
-    if (khandle != 0) {
-        char nid[12];
-        nid_encode(sym_name, nid);
-        intptr_t sym = kernel_dynlib_resolve(resolve_pid, khandle, nid);
-        if (sym != 0 && sym != (intptr_t)-1) {
-            return (void *)sym;
-        }
-    }
-    return NULL;
-}
-
-static void *media_tile_worker_fn(void *arg) {
-    media_tile_job_t *job = (media_tile_job_t *)arg;
-    int ok = 0;
-    int installed = 0;
-    int code = 0;
-    char step[48] = "mkdir_write";
-    char method[32] = "none";
-    char error[256] = {0};
-
-    fn_appinst_init_t        fn_init = NULL;
-    fn_appinst_term_t        fn_term = NULL;
-    fn_appinst_install_all_t fn_install_all = NULL;
-    fn_appinst_uninstall_t   fn_uninstall = NULL;
-    fn_appinst_install_dir_t fn_install_dir = NULL;
-    int did_init = 0;
-
-    if (!job->is_remove) {
-        job->last_step = "mkdir_write";
-        if (mkdir(MEDIA_TILE_APP_DIR, 0755) != 0 && errno != EEXIST) {
-            snprintf(step, sizeof(step), "mkdir_write");
-            code = errno;
-            snprintf(error, sizeof(error), "Failed creating %s (errno %d)", MEDIA_TILE_APP_DIR, errno);
-            goto finish;
-        }
-        if (mkdir(MEDIA_TILE_SYS_DIR, 0755) != 0 && errno != EEXIST) {
-            snprintf(step, sizeof(step), "mkdir_write");
-            code = errno;
-            snprintf(error, sizeof(error), "Failed creating %s (errno %d)", MEDIA_TILE_SYS_DIR, errno);
-            goto finish;
-        }
-        int w1 = write_file_if_changed(MEDIA_TILE_PARAM_PATH,
-                                       (const uint8_t *)MEDIA_TILE_PARAM_JSON,
-                                       sizeof(MEDIA_TILE_PARAM_JSON) - 1);
-        if (w1 != 0) {
-            snprintf(step, sizeof(step), "mkdir_write");
-            code = -w1;
-            snprintf(error, sizeof(error), "Failed writing param.json (errno %d)", -w1);
-            goto finish;
-        }
-        int w2 = write_file_if_changed(MEDIA_TILE_ICON_PATH, TILE_ICON_PNG, sizeof(TILE_ICON_PNG));
-        if (w2 != 0) {
-            snprintf(step, sizeof(step), "mkdir_write");
-            code = -w2;
-            snprintf(error, sizeof(error), "Failed writing icon0.png (errno %d)", -w2);
-            goto finish;
-        }
-    }
-
-    /* Native PS5 module load: sceKernelLoadStartModule + kernel_dynlib_handle fallback */
-    job->last_step = "load_module";
-    int mod_handle = sceKernelLoadStartModule("/system/common/lib/libSceAppInstUtil.sprx",
-                                              0, NULL, 0, NULL, NULL);
-    uint32_t khandle = 0;
-    pid_t resolve_pid = -1;
-    if (kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &khandle) != 0 || khandle == 0) {
-        resolve_pid = getpid();
-        (void)kernel_dynlib_handle(resolve_pid, "libSceAppInstUtil.sprx", &khandle);
-    }
-    if (mod_handle <= 0) {
-        if (khandle != 0) {
-            mod_handle = (int)khandle;
-        } else {
-            if (job->is_remove) {
-                /* Even if AppInstUtil failed to load, still clean up disk files on remove */
-                unlink(MEDIA_TILE_PARAM_PATH);
-                unlink(MEDIA_TILE_ICON_PATH);
-                rmdir(MEDIA_TILE_SYS_DIR);
-                rmdir(MEDIA_TILE_APP_DIR);
-                ok = 1;
-                installed = 0;
-                code = 0;
-                snprintf(step, sizeof(step), "done");
-                snprintf(method, sizeof(method), "cleanup_only");
-                goto finish;
-            }
-            snprintf(step, sizeof(step), "load_module");
-            code = mod_handle;
-            snprintf(error, sizeof(error), "sceKernelLoadStartModule(libSceAppInstUtil.sprx) failed (0x%08X)",
-                     (unsigned int)mod_handle);
-            goto finish;
-        }
-    }
-
-    /* Resolve required AppInstUtil entry points */
-    job->last_step = "resolve_syms";
-    fn_init        = (fn_appinst_init_t)resolve_appinst_sym(mod_handle, resolve_pid, khandle, "sceAppInstUtilInitialize");
-    fn_term        = (fn_appinst_term_t)resolve_appinst_sym(mod_handle, resolve_pid, khandle, "sceAppInstUtilTerminate");
-    fn_install_all = (fn_appinst_install_all_t)resolve_appinst_sym(mod_handle, resolve_pid, khandle, "sceAppInstUtilAppInstallAll");
-    fn_uninstall   = (fn_appinst_uninstall_t)resolve_appinst_sym(mod_handle, resolve_pid, khandle, "sceAppInstUtilAppUnInstall");
-
-    if (khandle != 0) {
-        intptr_t sym = kernel_dynlib_resolve(resolve_pid, khandle, "Wudg3Xe3heE");
-        if (sym != 0 && sym != (intptr_t)-1) {
-            fn_install_dir = (fn_appinst_install_dir_t)sym;
-        }
-    }
-
-    if (!fn_init || (!job->is_remove && !fn_install_dir && !fn_install_all)) {
-        snprintf(step, sizeof(step), "resolve_syms");
-        code = -1;
-        snprintf(error, sizeof(error), "Failed resolving AppInstUtil symbols (init=%d dir=%d all=%d)",
-                 fn_init ? 1 : 0, fn_install_dir ? 1 : 0, fn_install_all ? 1 : 0);
-        goto finish;
-    }
-
-    /* Initialize AppInstUtil session */
-    job->last_step = "init";
-    int irc = fn_init();
-    if (irc != 0 && irc != APPINST_ERR_ALREADY_INITED) {
-        snprintf(step, sizeof(step), "init");
-        code = irc;
-        snprintf(error, sizeof(error), "sceAppInstUtilInitialize failed (0x%08X)", (unsigned int)irc);
-        goto finish;
-    }
-    did_init = 1;
-
-    if (!job->is_remove) {
-        int rc = -1;
-        if (fn_install_dir) {
-            job->last_step = "install_dir";
-            snprintf(method, sizeof(method), "title_dir");
-            snprintf(step, sizeof(step), "install_dir");
-            rc = fn_install_dir(MEDIA_TILE_TITLE_ID, "/user/app/", NULL);
-            if (rc != 0 && rc != APPINST_ERR_ALREADY_INSTALLED && fn_install_all) {
-                job->last_step = "install_all";
-                snprintf(method, sizeof(method), "install_all");
-                snprintf(step, sizeof(step), "install_all");
-                rc = fn_install_all(NULL);
-            }
-        } else {
-            job->last_step = "install_all";
-            snprintf(method, sizeof(method), "install_all");
-            snprintf(step, sizeof(step), "install_all");
-            rc = fn_install_all(NULL);
-        }
-
-        if (rc == 0 || rc == APPINST_ERR_ALREADY_INSTALLED) {
-            ok = 1;
-            installed = 1;
-            code = 0;
-            snprintf(step, sizeof(step), "done");
-        } else {
-            code = rc;
-            snprintf(error, sizeof(error), "Media tile registration failed at %s (0x%08X)",
-                     step, (unsigned int)rc);
-        }
-    } else {
-        snprintf(method, sizeof(method), "uninstall");
-        if (fn_uninstall) {
-            job->last_step = "uninstall";
-            snprintf(step, sizeof(step), "uninstall");
-            (void)fn_uninstall(MEDIA_TILE_TITLE_ID);
-        }
-        unlink(MEDIA_TILE_PARAM_PATH);
-        unlink(MEDIA_TILE_ICON_PATH);
-        rmdir(MEDIA_TILE_SYS_DIR);
-        rmdir(MEDIA_TILE_APP_DIR);
-        ok = 1;
-        installed = 0;
-        code = 0;
-        error[0] = '\0';
-        snprintf(step, sizeof(step), "done");
-    }
-
-finish:
-    if (did_init && fn_term) {
-        job->last_step = "terminate";
-        (void)fn_term();
-    }
-
-    pthread_mutex_lock(&g_media_tile_op_mu);
-    g_media_tile_op_active = 0;
-    pthread_mutex_unlock(&g_media_tile_op_mu);
-
-    pthread_mutex_lock(&job->mu);
-    job->ok = ok;
-    job->installed = installed;
-    job->code = code;
-    snprintf(job->step, sizeof(job->step), "%s", step);
-    snprintf(job->method, sizeof(job->method), "%s", method);
-    snprintf(job->error, sizeof(job->error), "%s", error);
-    job->done = 1;
-    pthread_cond_signal(&job->cv);
-    pthread_mutex_unlock(&job->mu);
-
-    media_tile_job_release(job);
-    return NULL;
-}
-
-static void send_media_tile_result(int client_fd, int http_status, const char *status_text,
-                                   int ok, int installed, const char *step,
-                                   const char *last_step, const char *method,
-                                   int code, const char *error) {
-    strbuf_t sb;
-    sb_init(&sb);
-    sb_appendf(&sb, "{\"ok\":%s,\"supported\":true,\"installed\":%s,\"step\":",
-               ok ? "true" : "false", installed ? "true" : "false");
-    sb_append_json_str(&sb, (step && step[0]) ? step : "unknown");
-    sb_appendf(&sb, ",\"last_step\":");
-    sb_append_json_str(&sb, (last_step && last_step[0]) ? last_step : ((step && step[0]) ? step : "unknown"));
-    sb_appendf(&sb, ",\"method\":");
-    sb_append_json_str(&sb, (method && method[0]) ? method : "none");
-    sb_appendf(&sb, ",\"code\":%d,\"error\":", code);
-    sb_append_json_str(&sb, error ? error : "");
-    sb_appendf(&sb, "}");
-    http_send_response(client_fd, http_status, status_text, "application/json; charset=utf-8",
-                       sb.data ? sb.data : "{}", sb.len);
-    sb_free(&sb);
-}
-
-/* Pure stat() check + persisted setting + last startup/manual diagnostic (instant, zero AppInstUtil) */
-static void handle_api_media_tile_status(int client_fd) {
-    int installed = media_tile_files_present();
-    int auto_install = 1;
-    pthread_mutex_lock(&g_mutex);
-    auto_install = g_settings.auto_install_media_tile ? 1 : 0;
-    pthread_mutex_unlock(&g_mutex);
-
-    media_tile_diag_t diag;
-    pthread_mutex_lock(&g_media_tile_op_mu);
-    diag = g_media_tile_diag;
-    pthread_mutex_unlock(&g_media_tile_op_mu);
-
-    strbuf_t sb;
-    sb_init(&sb);
-    sb_appendf(&sb,
-               "{\"ok\":true,\"supported\":true,\"installed\":%s,\"title_id\":\"%s\","
-               "\"url\":\"%s\",\"auto_install_media_tile\":%s",
-               installed ? "true" : "false", MEDIA_TILE_TITLE_ID, MEDIA_TILE_URL,
-               auto_install ? "true" : "false");
-    if (diag.has_result) {
-        sb_appendf(&sb, ",\"last_result\":{\"source\":");
-        sb_append_json_str(&sb, diag.source);
-        sb_appendf(&sb, ",\"ok\":%s,\"step\":", diag.ok ? "true" : "false");
-        sb_append_json_str(&sb, diag.step);
-        sb_appendf(&sb, ",\"last_step\":");
-        sb_append_json_str(&sb, diag.last_step);
-        sb_appendf(&sb, ",\"method\":");
-        sb_append_json_str(&sb, diag.method);
-        sb_appendf(&sb, ",\"code\":%d,\"error\":", diag.code);
-        sb_append_json_str(&sb, diag.error);
-        sb_appendf(&sb, "}");
-    } else {
-        sb_appendf(&sb, ",\"last_result\":null");
-    }
-    sb_appendf(&sb, "}");
-    http_send_response(client_fd, 200, "OK", "application/json; charset=utf-8",
-                       sb.data ? sb.data : "{}", sb.len);
-    sb_free(&sb);
-}
-
-static int run_media_tile_op_core(int is_remove, const char *source,
-                                  int *ok_out, int *installed_out, int *code_out,
-                                  char *step_out, size_t step_sz,
-                                  char *last_step_out, size_t last_step_sz,
-                                  char *method_out, size_t method_sz,
-                                  char *error_out, size_t error_sz) {
-    pthread_mutex_lock(&g_media_tile_op_mu);
-    if (g_media_tile_op_active) {
-        pthread_mutex_unlock(&g_media_tile_op_mu);
-        *ok_out = 0;
-        *installed_out = media_tile_files_present();
-        *code_out = -1;
-        snprintf(step_out, step_sz, "busy");
-        snprintf(last_step_out, last_step_sz, "busy");
-        snprintf(method_out, method_sz, "none");
-        snprintf(error_out, error_sz, "Another AppInstUtil operation is still running (reboot PS5 if wedged)");
-        return 409;
-    }
-    g_media_tile_op_active = 1;
-    pthread_mutex_unlock(&g_media_tile_op_mu);
-
-    media_tile_job_t *job = (media_tile_job_t *)calloc(1, sizeof(*job));
-    if (!job) {
-        pthread_mutex_lock(&g_media_tile_op_mu);
-        g_media_tile_op_active = 0;
-        pthread_mutex_unlock(&g_media_tile_op_mu);
-        *ok_out = 0;
-        *installed_out = 0;
-        *code_out = -1;
-        snprintf(step_out, step_sz, "alloc");
-        snprintf(last_step_out, last_step_sz, "alloc");
-        snprintf(method_out, method_sz, "none");
-        snprintf(error_out, error_sz, "Out of memory");
-        return 500;
-    }
-    pthread_mutex_init(&job->mu, NULL);
-    pthread_cond_init(&job->cv, NULL);
-    job->refcount = 2;
-    job->is_remove = is_remove;
-    job->last_step = "spawn";
-
-    pthread_t tid;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, 256 * 1024);
-    int crc = pthread_create(&tid, &attr, media_tile_worker_fn, job);
-    pthread_attr_destroy(&attr);
-    if (crc != 0) {
-        pthread_mutex_lock(&g_media_tile_op_mu);
-        g_media_tile_op_active = 0;
-        pthread_mutex_unlock(&g_media_tile_op_mu);
-        job->refcount = 1;
-        media_tile_job_release(job);
-        *ok_out = 0;
-        *installed_out = 0;
-        *code_out = crc;
-        snprintf(step_out, step_sz, "spawn");
-        snprintf(last_step_out, last_step_sz, "spawn");
-        snprintf(method_out, method_sz, "none");
-        snprintf(error_out, error_sz, "Failed spawning AppInstUtil worker thread");
-        return 500;
-    }
-
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += MEDIA_TILE_TIMEOUT_SEC;
-
-    int timed_out = 0;
-    pthread_mutex_lock(&job->mu);
-    while (!job->done) {
-        int wrc = pthread_cond_timedwait(&job->cv, &job->mu, &ts);
-        if (wrc == ETIMEDOUT) {
-            timed_out = !job->done;
-            break;
-        }
-    }
-    const char *ls = job->last_step ? job->last_step : "unknown";
-    if (!timed_out) {
-        *ok_out = job->ok;
-        *installed_out = job->installed;
-        *code_out = job->code;
-        snprintf(step_out, step_sz, "%s", job->step);
-        snprintf(last_step_out, last_step_sz, "%s", ls);
-        snprintf(method_out, method_sz, "%s", job->method);
-        snprintf(error_out, error_sz, "%s", job->error);
-    } else {
-        *ok_out = 0;
-        *installed_out = media_tile_files_present();
-        *code_out = -1;
-        snprintf(step_out, step_sz, "timeout");
-        snprintf(last_step_out, last_step_sz, "%s", ls);
-        snprintf(method_out, method_sz, "none");
-        snprintf(error_out, error_sz, "AppInstUtil timed out at '%s' (12s)", ls);
-    }
-    pthread_mutex_unlock(&job->mu);
-    media_tile_job_release(job);
-
-    record_media_tile_diag(source, *ok_out, step_out, last_step_out, method_out, *code_out, error_out);
-    if (timed_out) return 504;
-    return *ok_out ? 200 : 500;
-}
-
-static void run_media_tile_op_isolated(int client_fd, int is_remove) {
-    int ok = 0, installed = 0, code = 0;
-    char step[48] = {0};
-    char last_step[48] = {0};
-    char method[32] = {0};
-    char error[256] = {0};
-
-    int http_code = run_media_tile_op_core(is_remove, "manual",
-                                           &ok, &installed, &code,
-                                           step, sizeof(step),
-                                           last_step, sizeof(last_step),
-                                           method, sizeof(method),
-                                           error, sizeof(error));
-    if (http_code == 200) {
-        ps5_notify_always(is_remove ? "GTA VI Rewind: Removed from PS5 Media tab"
-                                    : "GTA VI Rewind: Added to PS5 Media tab");
-        send_media_tile_result(client_fd, 200, "OK", 1, installed, step, last_step, method, code, "");
-    } else if (http_code == 504) {
-        ps5_notify_always("GTA VI Rewind: Media tile timed out at %s", last_step);
-        send_media_tile_result(client_fd, 504, "Gateway Timeout", 0, installed,
-                               step, last_step, method, code, error);
-    } else if (http_code == 409) {
-        send_media_tile_result(client_fd, 409, "Conflict", 0, installed,
-                               step, last_step, method, code, error);
-    } else {
-        ps5_notify_always("GTA VI Rewind: Media tile failed at %s (0x%08X)",
-                          last_step, (unsigned int)code);
-        send_media_tile_result(client_fd, 500, "Internal Server Error", 0, installed,
-                               step, last_step, method, code, error);
-    }
-}
-
-static void handle_api_media_tile_install(int client_fd) {
-    run_media_tile_op_isolated(client_fd, 0);
-}
-
-static void handle_api_media_tile_remove(int client_fd) {
-    run_media_tile_op_isolated(client_fd, 1);
-}
-
-static void *media_tile_startup_thread_fn(void *arg) {
-    (void)arg;
-    /* Skip AppInstUtil completely on subsequent boots if both files already match byte-for-byte */
-    if (media_tile_files_up_to_date()) {
-        return NULL;
-    }
-
-    int ok = 0, installed = 0, code = 0;
-    char step[48] = {0};
-    char last_step[48] = {0};
-    char method[32] = {0};
-    char error[256] = {0};
-
-    int http_code = run_media_tile_op_core(0, "startup",
-                                           &ok, &installed, &code,
-                                           step, sizeof(step),
-                                           last_step, sizeof(last_step),
-                                           method, sizeof(method),
-                                           error, sizeof(error));
-    if (http_code == 200 && ok) {
-        ps5_notify_always("GTA VI Rewind: Added to PS5 Media tab");
-    }
-    return NULL;
-}
-
-/* -------------------------------------------------------------------------
  * Per-Connection Detached HTTP Client Thread
  * ------------------------------------------------------------------------- */
 
@@ -7419,12 +6809,6 @@ static void *client_thread_fn(void *arg) {
         handle_api_ram_dump(client_fd, query);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/ram-dmap-test") == 0) {
         handle_api_ram_dmap_test(client_fd);
-    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/media-tile/status") == 0) {
-        handle_api_media_tile_status(client_fd);
-    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/media-tile/install") == 0) {
-        handle_api_media_tile_install(client_fd);
-    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/media-tile/remove") == 0) {
-        handle_api_media_tile_remove(client_fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/test-toast") == 0) {
         handle_api_test_toast(client_fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/ram-inject") == 0) {
@@ -7651,7 +7035,6 @@ int main(void) {
     load_snapshots_locked();
     set_last_event_locked("Started v" APP_VERSION " (Live DMAP Rewind + ZIP Import/Export + Pause Alerts)");
     int init_paused = g_settings.auto_capture_paused;
-    int init_auto_tile = g_settings.auto_install_media_tile;
     pthread_mutex_unlock(&g_mutex);
 
     /* 3. Launch disk watcher & live RAM watcher threads */
@@ -7679,17 +7062,6 @@ int main(void) {
 
     ps5_notify_always("GTA VI Rewind v" APP_VERSION " active: http://%s:%d%s",
                       g_ps5_ip, HTTP_PORT, init_paused ? " (Auto-saves PAUSED)" : "");
-
-    /* One-shot background startup auto-install of PS5 Media tab tile (non-blocking) */
-    if (init_auto_tile) {
-        pthread_t tile_tid;
-        pthread_attr_t tattr;
-        pthread_attr_init(&tattr);
-        pthread_attr_setdetachstate(&tattr, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&tattr, 256 * 1024);
-        (void)pthread_create(&tile_tid, &tattr, media_tile_startup_thread_fn, NULL);
-        pthread_attr_destroy(&tattr);
-    }
 
     /* 4. Accept loop spawning detached pthread per connection */
     pthread_attr_t cattr;
