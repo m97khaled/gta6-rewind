@@ -7,15 +7,15 @@
       "name": "GTA VI Rewind",
       "filename": "gta6-rewind.elf",
       "url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/gta6-rewind.elf",
-      "version": "3.4.6",
+      "version": "3.4.7",
       "category": "Game Mods",
       "description": "Live mid-session RAM & manual save rewind tool for GTA VI (PPSA38500).",
       "author": "m97khaled",
       "icon_key": "gta6-rewind",
       "source": "https://github.com/m97khaled/gta6-rewind",
       "details_url": "https://raw.githubusercontent.com/m97khaled/gta6-rewind/main/README.md",
-      "release_notes": "## v3.4.6\n- Auto-installs the PS5 Media-tab shortcut (GTAR00001 -> http://127.0.0.1:18460/) cleanly on startup by linking libSceIpmi, libSceUserService, and libSceSystemService ahead of libSceAppInstUtil (-Wl,--no-as-needed) with runtime NID Wudg3Xe3heE resolution and sceAppInstUtilAppInstallAll fallback.\n- Added lightweight PS5 Media Tile status row (powered by /api/status) and Reinstall Media Tile button under Settings.\n- Removed SO_REUSEPORT so duplicate instances cannot stack on port 18460; kept instant _exit(0) terminate and TV/DualSense UI mode.",
-      "sha256": "11ccd22479db66a291bf253c0f67524351d4f43a14462369ab8b781302307f31",
+      "release_notes": "## v3.4.7\n- Upgraded TV / Controller Layout to true 10-foot living-room sizing (1440px container, 960px modals, 18.5px+ body, 21px card titles, 54px+ buttons & icons, 24px protective Delete gap, 60x34px switches, glowing 3px neon DualSense focus rings).\n- Moved PS5 Media Tile status & Reinstall button into Settings -> Advanced & Diagnostics to keep Everyday Settings clean.\n- Zero backend logic changes from verified v3.4.6 (auto-installed GTAR00001 Media tile + ptwalk_dmap Live Rewind).",
+      "sha256": "71c409f7bb167dc1066f400eab87615ba3245e1c223fb495494825cef408df70",
       "size": 647752
     }
   ]

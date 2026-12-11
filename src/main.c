@@ -39,7 +39,7 @@
  * Configuration & Constants
  * ------------------------------------------------------------------------- */
 
-#define APP_VERSION           "3.4.6"
+#define APP_VERSION           "3.4.7"
 #define PLDMGR_FALLBACK_HOST  "192.168.1.111:18460"
 #define ZIP_IO_BUF_SIZE       (64U * 1024U)
 #define ZIP32_MAX_ARCHIVE_BYTES 0xF0000000ULL

@@ -13,7 +13,7 @@ endif
 HOST_CC ?= clang
 
 ELF     := gta6-rewind.elf
-VERSION := 3.4.6
+VERSION := 3.4.7
 
 CFLAGS  := -Wall -Wextra -Werror -Wno-overlength-strings -O2 -g
 LDFLAGS :=
@@ -22,7 +22,7 @@ LDLIBS  := -lpthread -Wl,--no-as-needed -lSceIpmi -lSceUserService -lSceSystemSe
 SRCS := src/main.c
 HDRS := src/webui.h src/tile_icon_png.h
 
-RELEASE_NOTES := \#\# v3.4.6\n- Auto-installs the PS5 Media-tab shortcut (GTAR00001 -> http://127.0.0.1:18460/) cleanly on startup by linking libSceIpmi, libSceUserService, and libSceSystemService ahead of libSceAppInstUtil (-Wl,--no-as-needed) with runtime NID Wudg3Xe3heE resolution and sceAppInstUtilAppInstallAll fallback.\n- Added lightweight PS5 Media Tile status row (powered by /api/status) and Reinstall Media Tile button under Settings.\n- Removed SO_REUSEPORT so duplicate instances cannot stack on port 18460; kept instant _exit(0) terminate and TV/DualSense UI mode.
+RELEASE_NOTES := \#\# v3.4.7\n- Upgraded TV / Controller Layout to true 10-foot living-room sizing (1440px container, 960px modals, 18.5px+ body, 21px card titles, 54px+ buttons & icons, 24px protective Delete gap, 60x34px switches, glowing 3px neon DualSense focus rings).\n- Moved PS5 Media Tile status & Reinstall button into Settings -> Advanced & Diagnostics to keep Everyday Settings clean.\n- Zero backend logic changes from verified v3.4.6 (auto-installed GTAR00001 Media tile + ptwalk_dmap Live Rewind).
 
 .PHONY: all clean deploy pldmgr-repo
 
